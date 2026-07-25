@@ -103,7 +103,7 @@ def build_portfolio(stocks, capital):
 
             2
 
-)
+        ) if risk > 0 else 0.0
 
         position = calculate_position_size(
             stock["allocation"],

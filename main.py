@@ -1,3 +1,9 @@
+import sys
+import pandas as pd
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+from app.health.checker import run_health_check
 from app.telegram.notifier import (
     notify_buys,
     notify_summary,
@@ -32,6 +38,8 @@ from app.scheduler.run_lock import already_ran, mark_run
 def run_daily():
 
     log("ATLAS Started")
+
+    run_health_check()
 
     settings = load_settings()
 
@@ -98,7 +106,17 @@ def run_daily():
 
         )
 
+        if data is None or data.empty:
+
+            log(f"Warning: No data fetched for {symbol}")
+
+            continue
+
         data = add_all_indicators(data)
+
+        if data.empty:
+
+            continue
 
         latest = data.iloc[-1]
 
@@ -112,9 +130,9 @@ def run_daily():
 
             "symbol": symbol,
 
-            "price": round(float(latest["Close"]),2),
+            "price": round(float(latest["Close"]), 2),
 
-            "atr": round(float(latest["ATR"]),2),
+            "atr": round(float(latest["ATR"]), 2) if not pd.isna(latest["ATR"]) else 0.0,
 
             "decision": {
 
@@ -127,9 +145,10 @@ def run_daily():
             }
 
         })
+
     log(
 
-    f"Market Scan Completed : {len(all_stocks)} Stocks"
+        f"Market Scan Completed : {len(all_stocks)} Stocks"
 
     )
     # ==========================================

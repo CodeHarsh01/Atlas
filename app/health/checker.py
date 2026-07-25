@@ -4,17 +4,20 @@ from app.config.settings import load_settings
 
 
 REQUIRED_FILES = [
-
     "app/config/settings.json",
-
     "app/config/watchlist.json",
-
-    "app/positions/positions.json",
-
-    "app/journal/trades.json",
-
     "app/config/telegram.json"
+]
 
+REQUIRED_SETTINGS_KEYS = [
+    "capital",
+    "default_period",
+    "default_interval",
+    "auto_add_positions",
+    "max_open_positions",
+    "time_stop_days",
+    "cash_reserve_percent",
+    "trailing_stop_atr_multiplier"
 ]
 
 
@@ -34,21 +37,7 @@ def run_health_check():
 
     settings = load_settings()
 
-    required_keys = [
-
-        "capital",
-
-        "default_period",
-
-        "default_interval",
-
-        "auto_add_positions",
-
-        "max_open_positions"
-
-    ]
-
-    for key in required_keys:
+    for key in REQUIRED_SETTINGS_KEYS:
 
         if key not in settings:
 

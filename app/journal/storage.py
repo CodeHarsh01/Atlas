@@ -32,3 +32,7 @@ def save_trades(all_trades):
 def add_trade(trade):
 
     trades.insert_one(trade)
+
+
+# Alias for backward compatibility
+load_journal = load_trades

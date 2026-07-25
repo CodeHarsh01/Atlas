@@ -14,4 +14,4 @@ trades = db["trades"]
 run_lock = db["run_lock"]
 settings = db["settings"]
 
-print("✅ MongoDB Connected")
+print("[OK] MongoDB Connected")

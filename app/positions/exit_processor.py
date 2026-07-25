@@ -1,5 +1,8 @@
 from datetime import datetime
 
+from app.risk.trailing_stop import update_trailing_stop
+from app.risk.adaptive_target import update_target
+
 from app.journal.recorder import record_trade
 
 from app.positions.storage import (
@@ -50,7 +53,19 @@ def process_exits():
 
         )
 
+        if data is None or data.empty:
+
+            updated_positions.append(position)
+
+            continue
+
         data = add_all_indicators(data)
+
+        if data.empty:
+
+            updated_positions.append(position)
+
+            continue
 
         latest = data.iloc[-1]
 
@@ -70,6 +85,22 @@ def process_exits():
         if current_price > position["highest_price"]:
             position["highest_price"] = current_price
 
+        # ==================================
+        # Trailing Stop (moves stop up only)
+        # ==================================
+
+        old_stop = position["stop_loss"]
+
+        position["stop_loss"] = update_trailing_stop(
+
+            highest_price=position["highest_price"],
+
+            atr=position["atr"],
+
+            current_stop=position["stop_loss"]
+
+        )
+
         position["pnl"] = round(
             (current_price - position["buy_price"]) *
             position["quantity"],
@@ -83,12 +114,30 @@ def process_exits():
         )
 
         # ==================================
-        # Analysis
+        # Analysis + Score
         # ==================================
 
         analysis = analyze_stock(latest)
 
         score = calculate_score(analysis)
+
+        # ==================================
+        # Adaptive Target Extension
+        # ==================================
+
+        if position.get("target") is not None:
+
+            position["target"] = update_target(
+
+                current_target=position["target"],
+
+                current_price=current_price,
+
+                atr=float(latest["ATR"]),
+
+                score=score["score"]
+
+            )
 
         # ==================================
         # Partial Profit Booking
@@ -124,7 +173,7 @@ def process_exits():
 
                 position["partial_booked"] = True
 
-                # Move Stop Loss to Break Even
+                # Move stop loss to break-even (overrides trailing stop for safety)
                 position["stop_loss"] = position["buy_price"]
 
                 position["break_even"] = True
@@ -138,7 +187,42 @@ def process_exits():
                 print("=" * 50)
 
         # ==================================
-        # Exit Decision
+        # Trailing Stop Hit Check
+        # (detected separately so we can
+        #  label exit reason as TRAILING_STOP)
+        # ==================================
+
+        trailing_stop_hit = (
+            not position.get("break_even", False)
+            and position["stop_loss"] > old_stop
+            and current_price <= position["stop_loss"]
+        )
+
+        if trailing_stop_hit:
+
+            position["status"] = "CLOSED"
+
+            position["sell_date"] = datetime.now().strftime("%Y-%m-%d")
+
+            position["sell_price"] = current_price
+
+            position["exit_reason"] = "TRAILING_STOP"
+
+            sold_positions.append(position)
+
+            print(
+                f"SELL : {position['symbol']} "
+                f"(TRAILING_STOP)"
+            )
+
+            record_trade(position)
+
+            updated_positions.append(position)
+
+            continue
+
+        # ==================================
+        # Main Exit Decision
         # ==================================
 
         decision = should_exit(
