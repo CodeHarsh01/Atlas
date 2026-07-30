@@ -247,6 +247,34 @@ def run_daily():
     log("ATLAS Finished Successfully")
 
 
+
+# ==========================================
+# STEP 9 : Weekly Report
+# ==========================================
+
+now = datetime.now(ZoneInfo("Asia/Kolkata"))
+
+if (
+
+    now.weekday() == 4
+
+    and current_session() == "afternoon"
+
+    and not weekly_report_sent()
+
+):
+
+    report = generate_weekly_report()
+
+    print("\n===== WEEKLY REPORT =====\n")
+
+    print(report)
+
+    # If you have Telegram function
+    # notify_weekly_report(report)
+
+    mark_weekly_report_sent()
+
 if __name__ == "__main__":
 
     try:
