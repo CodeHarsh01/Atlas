@@ -7,7 +7,8 @@ from app.health.checker import run_health_check
 from app.telegram.notifier import (
     notify_buys,
     notify_summary,
-    notify_sells
+    notify_sells,
+    notify_weekly
 )
 
 from app.positions.exit_processor import process_exits
@@ -255,23 +256,12 @@ def run_daily():
 now = datetime.now(ZoneInfo("Asia/Kolkata"))
 
 if (
-
     now.weekday() == 4
-
     and current_session() == "afternoon"
-
     and not weekly_report_sent()
-
 ):
 
-    report = generate_weekly_report()
-
-    print("\n===== WEEKLY REPORT =====\n")
-
-    print(report)
-
-    # If you have Telegram function
-    # notify_weekly_report(report)
+    notify_weekly()
 
     mark_weekly_report_sent()
 
