@@ -33,7 +33,18 @@ from app.config.settings import (
 from app.logger.logger import log
 from app.logger.error_logger import log_error
 from app.scheduler.run_lock import already_ran, mark_run
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
+from app.reports.weekly_report import generate_weekly_report
+
+from app.scheduler.weekly_lock import (
+
+    weekly_report_sent,
+
+    mark_weekly_report_sent
+
+)
 
 def run_daily():
 
