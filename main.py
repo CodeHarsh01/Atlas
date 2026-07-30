@@ -37,14 +37,15 @@ from app.scheduler.run_lock import already_ran, mark_run
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from app.reports.weekly_report import generate_weekly_report
+from app.scheduler.run_lock import (
+    already_ran,
+    mark_run,
+    current_session
+)
 
 from app.scheduler.weekly_lock import (
-
     weekly_report_sent,
-
     mark_weekly_report_sent
-
 )
 
 def run_daily():
@@ -244,11 +245,6 @@ def run_daily():
 
     notify_summary(open_positions)
 
-    log("Telegram Notifications Sent")
-    log("ATLAS Finished Successfully")
-
-
-
 # ==========================================
 # STEP 9 : Weekly Report
 # ==========================================
@@ -256,7 +252,7 @@ def run_daily():
 now = datetime.now(ZoneInfo("Asia/Kolkata"))
 
 if (
-    now.weekday() == 4
+    now.weekday() == 4            # Friday
     and current_session() == "afternoon"
     and not weekly_report_sent()
 ):
@@ -264,6 +260,9 @@ if (
     notify_weekly()
 
     mark_weekly_report_sent()
+
+log("Telegram Notifications Sent")
+log("ATLAS Finished Successfully")
 
 if __name__ == "__main__":
 
