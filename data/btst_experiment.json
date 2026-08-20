@@ -1,0 +1,12 @@
+{
+    "experiment_name": "BTST_PAPER_10000",
+    "starting_capital": 10000.0,
+    "current_capital": 10000.0,
+    "trades": [],
+    "equity_curve": [
+        {
+            "timestamp": "2026-08-20T21:52:34.461488+05:30",
+            "equity": 10000.0
+        }
+    ]
+}

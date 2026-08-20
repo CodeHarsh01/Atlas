@@ -1,30 +1,22 @@
 import sys
 import pandas as pd
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
-
-from app.health.checker import run_health_check
-from app.telegram.notifier import (
-    notify_buys,
-    notify_summary,
-    notify_sells
+from app.strategy.btst.exit import process_btst_exits
+from app.strategy.btst.paper import (
+    create_btst_paper_position,
+    get_open_btst_positions,
+    MAX_POSITIONS
 )
 
-from app.positions.exit_processor import process_exits
-from app.positions.manager import add_position
+from app.health.checker import run_health_check
+
 from app.positions.storage import load_positions
-from app.positions.portfolio import available_capital
-from app.positions.updater import update_positions
-
-from app.portfolio.manager import build_portfolio
-
-from app.decision.signal import generate_signal
-from app.decision.scoring import calculate_score
-from app.analysis.analysis import analyze_stock
 
 from app.indicators import add_all_indicators
 from app.market.fetcher import fetch_stock_data
-from app.scheduler.market_schedule import should_run
+
 from app.config.settings import (
     load_settings,
     load_watchlist
@@ -32,12 +24,30 @@ from app.config.settings import (
 
 from app.logger.logger import log
 from app.logger.error_logger import log_error
-from app.scheduler.run_lock import already_ran, mark_run
+
+from app.scheduler.market_schedule import should_run
+from app.scheduler.run_lock import (
+    already_ran,
+    mark_run
+)
+
+from app.strategy.btst.signal import generate_btst_signal
+from app.strategy.btst.paper import (
+    calculate_btst_position,
+    MAX_POSITIONS
+)
+
+
+# ============================================================
+# PAPER CAPITAL
+# ============================================================
+
+PAPER_STARTING_CAPITAL = 10_000
 
 
 def run_daily():
 
-    log("ATLAS Started")
+    log("ATLAS BTST PAPER MODE Started")
 
     run_health_check()
 
@@ -45,56 +55,92 @@ def run_daily():
 
     watchlist = load_watchlist()
 
-    # ==========================================
-    # STEP 1 : Update Existing Positions
-    # ==========================================
-
-    update_positions()
-
-    updated_positions, sold_positions = process_exits()
-
-    if sold_positions:
-
-        notify_sells(sold_positions)
-
-    print("\n===== OPEN POSITIONS =====\n")
-
-    for position in updated_positions:
-
-        if position["status"] == "OPEN":
-
-            print(position)
-
-    log("Updated existing positions")
-
-    log(
-
-        f"Closed Positions : {len(sold_positions)}"
-
-    )
-    # ==========================================
-    # STEP 2 : Existing Holdings
-    # ==========================================
+    # ========================================================
+    # STEP 1 : LOAD EXISTING PAPER POSITIONS
+    # ========================================================
 
     positions = load_positions()
 
-    owned = {
+    open_positions = [
 
-        position["symbol"]
+        position
 
         for position in positions
 
-        if position["status"] == "OPEN"
+        if position.get("status") == "OPEN"
+        and position.get("mode") == "PAPER"
+        and position.get("strategy") == "RELAXED_BTST"
 
-    }
+    ]
 
-    # ==========================================
-    # STEP 3 : Market Scan
-    # ==========================================
+    print("\n===== OPEN BTST PAPER POSITIONS =====\n")
 
-    all_stocks = []
+    for position in open_positions:
+
+        print(position)
+
+    log(
+        f"Open BTST Paper Positions : {len(open_positions)}"
+    )
+
+    # ========================================================
+    # STEP 2 : MAX POSITION CHECK
+    # ========================================================
+
+    if len(open_positions) >= MAX_POSITIONS:
+
+        print(
+            f"\nMaximum {MAX_POSITIONS} BTST positions already open."
+        )
+
+        log(
+            "Maximum BTST paper positions reached."
+        )
+
+        return
+
+    # ========================================================
+    # STEP 3 : PAPER CAPITAL
+    # ========================================================
+
+    # For now we start with ₹10,000 paper capital.
+    #
+    # Later this will be connected to the paper portfolio
+    # balance so that profits/losses compound automatically.
+
+    paper_capital = PAPER_STARTING_CAPITAL
+
+    print(
+        f"\nPaper Capital : ₹{paper_capital:,.2f}"
+    )
+
+    # ========================================================
+    # STEP 4 : MARKET SCAN
+    # ========================================================
+
+    btst_candidates = []
 
     for symbol in watchlist:
+
+        # ----------------------------------------------
+        # Ignore stocks already held
+        # ----------------------------------------------
+
+        already_open = any(
+
+            position.get("symbol") == symbol
+
+            for position in open_positions
+
+        )
+
+        if already_open:
+
+            continue
+
+        # ----------------------------------------------
+        # Fetch data
+        # ----------------------------------------------
 
         data = fetch_stock_data(
 
@@ -108,133 +154,211 @@ def run_daily():
 
         if data is None or data.empty:
 
-            log(f"Warning: No data fetched for {symbol}")
+            log(
+                f"Warning: No data fetched for {symbol}"
+            )
 
             continue
 
+        # ----------------------------------------------
+        # Indicators
+        # ----------------------------------------------
+
         data = add_all_indicators(data)
 
-        if data.empty:
+        if data is None or data.empty:
+
+            continue
+
+        if len(data) < 20:
 
             continue
 
         latest = data.iloc[-1]
 
-        analysis = analyze_stock(latest)
+        # ----------------------------------------------
+        # ATR
+        # ----------------------------------------------
 
-        score = calculate_score(analysis)
+        atr = latest.get("ATR")
 
-        signal = generate_signal(score["score"])
+        if pd.isna(atr) or atr <= 0:
 
-        all_stocks.append({
+            continue
+
+        # ----------------------------------------------
+        # RELAXED BTST SIGNAL
+        # ----------------------------------------------
+
+        signal = generate_btst_signal(data)
+
+        if not signal:
+
+            continue
+
+        # ----------------------------------------------
+        # Entry
+        # ----------------------------------------------
+
+        entry_price = float(
+            latest["Close"]
+        )
+
+        btst_candidates.append({
 
             "symbol": symbol,
 
-            "price": round(float(latest["Close"]), 2),
+            "entry_price": entry_price,
 
-            "atr": round(float(latest["ATR"]), 2) if not pd.isna(latest["ATR"]) else 0.0,
-
-            "decision": {
-
-                "score": score["score"],
-
-                "signal": signal["signal"],
-
-                "tradable": signal["tradable"]
-
-            }
+            "atr": float(atr)
 
         })
 
     log(
-
-        f"Market Scan Completed : {len(all_stocks)} Stocks"
-
-    )
-    # ==========================================
-    # STEP 4 : Ignore Existing Holdings
-    # ==========================================
-
-    buy_candidates = [
-
-        stock
-
-        for stock in all_stocks
-
-        if stock["symbol"] not in owned
-
-    ]
-
-    # ==========================================
-    # STEP 5 : Available Capital
-    # ==========================================
-
-    capital = available_capital(
-
-        settings["capital"]
-
+        f"BTST Signals Found : {len(btst_candidates)}"
     )
 
-    print(f"\nAvailable Capital : ₹{capital}")
+    # ========================================================
+    # STEP 5 : CREATE PAPER POSITIONS
+    # ========================================================
 
-    # ==========================================
-    # STEP 6 : Build Portfolio
-    # ==========================================
+    if not btst_candidates:
 
-    portfolio = build_portfolio(
+        print(
+            "\nNo Relaxed BTST signals found."
+        )
 
-        buy_candidates,
+        return
 
-        capital
-
+    print(
+        "\n===== RELAXED BTST PAPER SIGNALS =====\n"
     )
-    
+
+    positions_to_add = []
+
+    available_slots = (
+        MAX_POSITIONS
+        - len(open_positions)
+    )
+
+    for candidate in btst_candidates:
+
+        if len(positions_to_add) >= available_slots:
+
+            break
+
+        paper_position = calculate_btst_position(
+
+            symbol=candidate["symbol"],
+
+            entry_price=candidate["entry_price"],
+
+            atr=candidate["atr"],
+
+            paper_capital=paper_capital,
+
+            open_positions=open_positions
+            + positions_to_add
+
+        )
+
+        if paper_position is None:
+
+            continue
+
+        positions_to_add.append(
+            paper_position
+        )
+
+        print(
+            f"\nPAPER BUY : {candidate['symbol']}"
+        )
+
+        print(
+            f"Entry     : ₹{paper_position['entry_price']}"
+        )
+
+        print(
+            f"Quantity  : {paper_position['quantity']}"
+        )
+
+        print(
+            f"ATR       : ₹{paper_position['atr']}"
+        )
+
+        print(
+            f"SL        : ₹{paper_position['stop_loss']}"
+        )
+
+        print(
+            f"Target    : ₹{paper_position['target']}"
+        )
+
+        print(
+            f"Risk      : ₹{paper_position['risk_amount']}"
+        )
+
+        print(
+            f"Target P&L: ₹{paper_position['target_profit']}"
+        )
+
+        print(
+            "RR        : 1:4"
+        )
+
+        print(
+            "Mode      : PAPER"
+        )
+
+    # ========================================================
+    # STEP 6 : PAPER POSITION OUTPUT
+    # ========================================================
+
+    if not positions_to_add:
+
+        print(
+            "\nNo valid paper positions created."
+        )
+
+        return
+
+    print(
+        "\n===== PAPER POSITIONS CREATED =====\n"
+    )
+
+    for position in positions_to_add:
+
+        print(position)
+
+    # ========================================================
+    # IMPORTANT
+    # ========================================================
+    #
+    # We DO NOT call:
+    #
+    # add_position()
+    #
+    # because that belongs to the old real/Swing
+    # position system.
+    #
+    # The next step will create a dedicated BTST
+    # paper storage function.
+    #
+    # ========================================================
+
     log(
-
-        f"New BUY Signals : {len(portfolio)}"
-
+        f"Paper BTST Positions Created : "
+        f"{len(positions_to_add)}"
     )
 
-    # ==========================================
-    # STEP 7 : Auto Add Positions
-    # ==========================================
+    log(
+        "ATLAS BTST Paper Scan Finished"
+    )
 
-    if portfolio:
 
-        print("\n===== BUY RECOMMENDATIONS =====\n")
-
-        for position in portfolio:
-
-            print(position)
-
-            if settings["auto_add_positions"]:
-
-                if add_position(position):
-
-                    print(f"Added Position : {position['symbol']}")
-
-        notify_buys(portfolio)
-
-    else:
-
-        print("\nNo new BUY opportunities.")
-
-    # ==========================================
-    # STEP 8 : Daily Summary
-    # ==========================================
-
-    updated_positions = load_positions()
-
-    open_positions = [
-        p for p in updated_positions
-        if p["status"] == "OPEN"
-    ]
-
-    notify_summary(open_positions)
-
-    log("Telegram Notifications Sent")
-    log("ATLAS Finished Successfully")
-
+# ============================================================
+# MAIN
+# ============================================================
 
 if __name__ == "__main__":
 
@@ -242,15 +366,21 @@ if __name__ == "__main__":
 
         if not should_run():
 
-            print("Outside trading window. Exiting...")
+            print(
+                "Outside trading window. Exiting..."
+            )
 
         elif already_ran():
 
-            print("ATLAS already executed for this session.")
+            print(
+                "ATLAS already executed for this session."
+            )
 
         else:
 
-            print("Trading window detected.")
+            print(
+                "BTST trading window detected."
+            )
 
             run_daily()
 
@@ -260,4 +390,4 @@ if __name__ == "__main__":
 
         log_error(error)
 
-        raise
+        raise 
