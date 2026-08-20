@@ -1,5 +1,5 @@
 from app.telegram.sender import send_message
-
+from app.reports.weekly import generate_weekly_report
 from app.telegram.formatter import (
 
     format_buy_alert,
@@ -46,3 +46,11 @@ def notify_summary(open_positions):
     )
 
     send_message(message)
+
+def notify_weekly():
+
+    message = generate_weekly_report()
+
+    if message:
+
+        send_message(message)

@@ -11,6 +11,12 @@ from app.strategy.btst.paper import (
 )
 
 from app.health.checker import run_health_check
+from app.telegram.notifier import (
+    notify_buys,
+    notify_summary,
+    notify_sells,
+    notify_weekly
+)
 
 from app.positions.storage import load_positions
 
@@ -24,26 +30,20 @@ from app.config.settings import (
 
 from app.logger.logger import log
 from app.logger.error_logger import log_error
+from app.scheduler.run_lock import already_ran, mark_run
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from app.scheduler.market_schedule import should_run
 from app.scheduler.run_lock import (
     already_ran,
-    mark_run
+    mark_run,
+    current_session
 )
 
-from app.strategy.btst.signal import generate_btst_signal
-from app.strategy.btst.paper import (
-    calculate_btst_position,
-    MAX_POSITIONS
+from app.scheduler.weekly_lock import (
+    weekly_report_sent,
+    mark_weekly_report_sent
 )
-
-
-# ============================================================
-# PAPER CAPITAL
-# ============================================================
-
-PAPER_STARTING_CAPITAL = 10_000
-
 
 def run_daily():
 
@@ -352,13 +352,66 @@ def run_daily():
     )
 
     log(
-        "ATLAS BTST Paper Scan Finished"
+
+        f"New BUY Signals : {len(portfolio)}"
+
     )
 
+    # ==========================================
+    # STEP 7 : Auto Add Positions
+    # ==========================================
 
-# ============================================================
-# MAIN
-# ============================================================
+    if portfolio:
+
+        print("\n===== BUY RECOMMENDATIONS =====\n")
+
+        for position in portfolio:
+
+            print(position)
+
+            if settings["auto_add_positions"]:
+
+                if add_position(position):
+
+                    print(f"Added Position : {position['symbol']}")
+
+        notify_buys(portfolio)
+
+    else:
+
+        print("\nNo new BUY opportunities.")
+
+    # ==========================================
+    # STEP 8 : Daily Summary
+    # ==========================================
+
+    updated_positions = load_positions()
+
+    open_positions = [
+        p for p in updated_positions
+        if p["status"] == "OPEN"
+    ]
+
+    notify_summary(open_positions)
+
+# ==========================================
+# STEP 9 : Weekly Report
+# ==========================================
+
+now = datetime.now(ZoneInfo("Asia/Kolkata"))
+
+if (
+    now.weekday() == 4            # Friday
+    and current_session() == "afternoon"
+    and not weekly_report_sent()
+):
+
+    notify_weekly()
+
+    mark_weekly_report_sent()
+
+log("Telegram Notifications Sent")
+log("ATLAS Finished Successfully")
 
 if __name__ == "__main__":
 

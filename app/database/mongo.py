@@ -13,5 +13,6 @@ positions = db["positions"]
 trades = db["trades"]
 run_lock = db["run_lock"]
 settings = db["settings"]
+weekly_report_lock = db["weekly_report_lock"]
 
 print("[OK] MongoDB Connected")

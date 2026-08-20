@@ -1,7 +1,7 @@
 {
     "mode": "paper",
     "broker": "groww",
-    "capital": 10000,
+    "capital": 100000,
     "reserve_cash_percent": 10,
     "risk_per_trade": 2,
     "max_open_positions": 5,
