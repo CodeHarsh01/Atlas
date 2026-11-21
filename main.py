@@ -1,446 +1,173 @@
+"""
+ATLAS V2 - Main CLI Entry Point
+Automated Nifty 50 Swing Paper Trading System.
+Supports modular execution: collect, scan, backtest, paper, sync, report, status, and schedule.
+"""
+
 import sys
-import pandas as pd
-
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-from app.strategy.btst.exit import process_btst_exits
-from app.strategy.btst.paper import (
-    create_btst_paper_position,
-    get_open_btst_positions,
-    MAX_POSITIONS
-)
-
-from app.health.checker import run_health_check
-from app.telegram.notifier import (
-    notify_buys,
-    notify_summary,
-    notify_sells,
-    notify_weekly
-)
-
-from app.positions.storage import load_positions
-
-from app.indicators import add_all_indicators
-from app.market.fetcher import fetch_stock_data
-
-from app.config.settings import (
-    load_settings,
-    load_watchlist
-)
-
-from app.logger.logger import log
-from app.logger.error_logger import log_error
-from app.scheduler.run_lock import already_ran, mark_run
+import argparse
+import logging
 from datetime import datetime
-from zoneinfo import ZoneInfo
+from config.settings import CONFIG
+from modules.database import DatabaseManager
+from modules.data_collector import MarketDataCollector
+from modules.strategy import TrendBreakoutStrategy
+from modules.paper_trader import PaperTradingEngine
+from modules.backtester import HistoricalBacktester
+from modules.google_sheets import GoogleSheetsSync
+from modules.reporting import PerformanceReporter
+from modules.scheduler import AtlasScheduler
 
-from app.scheduler.run_lock import (
-    already_ran,
-    mark_run,
-    current_session
-)
 
-from app.scheduler.weekly_lock import (
-    weekly_report_sent,
-    mark_weekly_report_sent
-)
-
-def run_daily():
-
-    log("ATLAS BTST PAPER MODE Started")
-
-    run_health_check()
-
-    settings = load_settings()
-
-    watchlist = load_watchlist()
-
-    # ========================================================
-    # STEP 1 : LOAD EXISTING PAPER POSITIONS
-    # ========================================================
-
-    positions = load_positions()
-
-    open_positions = [
-
-        position
-
-        for position in positions
-
-        if position.get("status") == "OPEN"
-        and position.get("mode") == "PAPER"
-        and position.get("strategy") == "RELAXED_BTST"
-
-    ]
-
-    print("\n===== OPEN BTST PAPER POSITIONS =====\n")
-
-    for position in open_positions:
-
-        print(position)
-
-    log(
-        f"Open BTST Paper Positions : {len(open_positions)}"
+def setup_logging():
+    """Configures console and file loggers."""
+    log_format = "%(asctime)s [%(levelname)s] [%(name)s]: %(message)s"
+    logging.basicConfig(
+        level=getattr(logging, CONFIG.log_level.upper(), logging.INFO),
+        format=log_format,
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(str(CONFIG.log_file), encoding="utf-8")
+        ]
     )
 
-    # ========================================================
-    # STEP 2 : MAX POSITION CHECK
-    # ========================================================
 
-    if len(open_positions) >= MAX_POSITIONS:
-
-        print(
-            f"\nMaximum {MAX_POSITIONS} BTST positions already open."
-        )
-
-        log(
-            "Maximum BTST paper positions reached."
-        )
-
-        return
-
-    # ========================================================
-    # STEP 3 : PAPER CAPITAL
-    # ========================================================
-
-    # For now we start with ₹10,000 paper capital.
-    #
-    # Later this will be connected to the paper portfolio
-    # balance so that profits/losses compound automatically.
-
-    paper_capital = PAPER_STARTING_CAPITAL
-
-    print(
-        f"\nPaper Capital : ₹{paper_capital:,.2f}"
-    )
-
-    # ========================================================
-    # STEP 4 : MARKET SCAN
-    # ========================================================
-
-    btst_candidates = []
-
-    for symbol in watchlist:
-
-        # ----------------------------------------------
-        # Ignore stocks already held
-        # ----------------------------------------------
-
-        already_open = any(
-
-            position.get("symbol") == symbol
-
-            for position in open_positions
-
-        )
-
-        if already_open:
-
-            continue
-
-        # ----------------------------------------------
-        # Fetch data
-        # ----------------------------------------------
-
-        data = fetch_stock_data(
-
-            symbol + ".NS",
-
-            settings["default_period"],
-
-            settings["default_interval"]
-
-        )
-
-        if data is None or data.empty:
-
-            log(
-                f"Warning: No data fetched for {symbol}"
-            )
-
-            continue
-
-        # ----------------------------------------------
-        # Indicators
-        # ----------------------------------------------
-
-        data = add_all_indicators(data)
-
-        if data is None or data.empty:
-
-            continue
-
-        if len(data) < 20:
-
-            continue
-
-        latest = data.iloc[-1]
-
-        # ----------------------------------------------
-        # ATR
-        # ----------------------------------------------
-
-        atr = latest.get("ATR")
-
-        if pd.isna(atr) or atr <= 0:
-
-            continue
-
-        # ----------------------------------------------
-        # RELAXED BTST SIGNAL
-        # ----------------------------------------------
-
-        signal = generate_btst_signal(data)
-
-        if not signal:
-
-            continue
-
-        # ----------------------------------------------
-        # Entry
-        # ----------------------------------------------
-
-        entry_price = float(
-            latest["Close"]
-        )
-
-        btst_candidates.append({
-
-            "symbol": symbol,
-
-            "entry_price": entry_price,
-
-            "atr": float(atr)
-
-        })
-
-    log(
-        f"BTST Signals Found : {len(btst_candidates)}"
-    )
-
-    # ========================================================
-    # STEP 5 : CREATE PAPER POSITIONS
-    # ========================================================
-
-    if not btst_candidates:
-
-        print(
-            "\nNo Relaxed BTST signals found."
-        )
-
-        return
-
-    print(
-        "\n===== RELAXED BTST PAPER SIGNALS =====\n"
-    )
-
-    positions_to_add = []
-
-    available_slots = (
-        MAX_POSITIONS
-        - len(open_positions)
-    )
-
-    for candidate in btst_candidates:
-
-        if len(positions_to_add) >= available_slots:
-
-            break
-
-        paper_position = calculate_btst_position(
-
-            symbol=candidate["symbol"],
-
-            entry_price=candidate["entry_price"],
-
-            atr=candidate["atr"],
-
-            paper_capital=paper_capital,
-
-            open_positions=open_positions
-            + positions_to_add
-
-        )
-
-        if paper_position is None:
-
-            continue
-
-        positions_to_add.append(
-            paper_position
-        )
-
-        print(
-            f"\nPAPER BUY : {candidate['symbol']}"
-        )
-
-        print(
-            f"Entry     : ₹{paper_position['entry_price']}"
-        )
-
-        print(
-            f"Quantity  : {paper_position['quantity']}"
-        )
-
-        print(
-            f"ATR       : ₹{paper_position['atr']}"
-        )
-
-        print(
-            f"SL        : ₹{paper_position['stop_loss']}"
-        )
-
-        print(
-            f"Target    : ₹{paper_position['target']}"
-        )
-
-        print(
-            f"Risk      : ₹{paper_position['risk_amount']}"
-        )
-
-        print(
-            f"Target P&L: ₹{paper_position['target_profit']}"
-        )
-
-        print(
-            "RR        : 1:4"
-        )
-
-        print(
-            "Mode      : PAPER"
-        )
-
-    # ========================================================
-    # STEP 6 : PAPER POSITION OUTPUT
-    # ========================================================
-
-    if not positions_to_add:
-
-        print(
-            "\nNo valid paper positions created."
-        )
-
-        return
-
-    print(
-        "\n===== PAPER POSITIONS CREATED =====\n"
-    )
-
-    for position in positions_to_add:
-
-        print(position)
-
-    # ========================================================
-    # IMPORTANT
-    # ========================================================
-    #
-    # We DO NOT call:
-    #
-    # add_position()
-    #
-    # because that belongs to the old real/Swing
-    # position system.
-    #
-    # The next step will create a dedicated BTST
-    # paper storage function.
-    #
-    # ========================================================
-
-    log(
-        f"Paper BTST Positions Created : "
-        f"{len(positions_to_add)}"
-    )
-
-    log(
-
-        f"New BUY Signals : {len(portfolio)}"
-
-    )
-
-    # ==========================================
-    # STEP 7 : Auto Add Positions
-    # ==========================================
-
-    if portfolio:
-
-        print("\n===== BUY RECOMMENDATIONS =====\n")
-
-        for position in portfolio:
-
-            print(position)
-
-            if settings["auto_add_positions"]:
-
-                if add_position(position):
-
-                    print(f"Added Position : {position['symbol']}")
-
-        notify_buys(portfolio)
-
+def handle_collect(args, db):
+    collector = MarketDataCollector(db)
+    print(f"\n[*] Collecting market data (Period: {args.period})...")
+    res = collector.collect_all_data(period=args.period)
+    print("\n[+] Data Collection Completed:")
+    print(f"    - Status: {res['status']}")
+    print(f"    - Saved Rows: {res['total_rows_saved']}")
+    print(f"    - Success: {res['successful']}/{res['total_requested']}")
+    print(f"    - Duration: {res['duration_seconds']}s")
+    if res['failed_tickers']:
+        print(f"    - Failed Tickers: {res['failed_tickers']}")
+
+
+def handle_scan(args, db):
+    strategy = TrendBreakoutStrategy(db_manager=db)
+    target_date = args.date or None
+    print(f"\n[*] Scanning Nifty 50 constituents for signals (Date: {target_date or 'latest available'})...")
+    results = strategy.scan_universe(date=target_date)
+    buy_signals = [s for s in results if s["signal"] == "BUY"]
+
+    print(f"\n[+] Universe Scan Summary ({len(results)} stocks analyzed):")
+    print(f"    - BUY Signals Generated: {len(buy_signals)}")
+    if buy_signals:
+        print("\n    Eligible Opportunities (Ranked):")
+        for s in buy_signals:
+            print(f"    * {s['symbol']} ({s['company']}): Close=₹{s['close']:.2f}, RSI={s['rsi']:.1f}, 20D High=₹{s['breakout_level']:.2f}, Score={s['ranking_score']:.2f}")
     else:
+        print("    - No stocks meet all conditions. Zero trades forced; capital safely parked in cash.")
 
-        print("\nNo new BUY opportunities.")
 
-    # ==========================================
-    # STEP 8 : Daily Summary
-    # ==========================================
+def handle_backtest(args, db):
+    backtester = HistoricalBacktester(db_manager=db)
+    print(f"\n[*] Running Historical Backtest (Dates: {args.start_date or 'auto'} to {args.end_date or 'auto'})...")
+    report = backtester.run_simulation(start_date=args.start_date, end_date=args.end_date)
+    om = report["overall_metrics"]
+    im = report["in_sample_metrics"]
+    osm = report["out_sample_metrics"]
 
-    updated_positions = load_positions()
+    print("\n" + "=" * 76)
+    print("                      ATLAS V2 - HISTORICAL BACKTEST REPORT                ")
+    print("=" * 76)
+    print(f" Testing Window     : {report['period_start']} to {report['period_end']} ({report['total_sessions']} sessions)")
+    print(f" Out-of-Sample Date : From {report['split_date']} onwards")
+    print(f" Starting Capital   : ₹{report['starting_capital']:,.2f}")
+    print(f" Benchmark (^NSEI)  : {report['benchmark_return_pct']:+.2f}%")
+    print("-" * 76)
+    print(" [OVERALL PERFORMANCE]")
+    print(f" Total Trades       : {om['total_trades']} | Win Rate: {om['win_rate']:.2f}% | Profit Factor: {om['profit_factor']:.2f}")
+    print(f" Total Net Return   : {om['total_return_pct']:+.2f}% (Net P&L: ₹{om['net_pnl']:+,.2f})")
+    print(f" Max Drawdown       : {om['max_drawdown_pct']:.2f}% | Market Exposure: {om['exposure_pct']:.1f}%")
+    print(f" Avg Win / Avg Loss : ₹{om['avg_win']:+.2f} / ₹{om['avg_loss']:.2f} | Avg Holding: {om['avg_holding_days']:.1f} days")
+    print("-" * 76)
+    print(" [CHRONOLOGICAL TRAIN / TEST SPLIT]")
+    print(f" In-Sample (Train)  : {im['total_trades']} trades | Return: {im['total_return_pct']:+.2f}% | Win Rate: {im['win_rate']:.1f}% | PF: {im['profit_factor']:.2f}")
+    print(f" Out-of-Sample(Test): {osm['total_trades']} trades | Return: {osm['total_return_pct']:+.2f}% | Win Rate: {osm['win_rate']:.1f}% | PF: {osm['profit_factor']:.2f}")
+    print("=" * 76)
 
-    open_positions = [
-        p for p in updated_positions
-        if p["status"] == "OPEN"
-    ]
 
-    notify_summary(open_positions)
+def handle_paper(args, db):
+    scheduler = AtlasScheduler(db)
+    print(f"\n[*] Executing Paper Trading Cycle (Date: {args.date or 'today'})...")
+    res = scheduler.run_daily_pipeline(target_date=args.date)
+    print(f"\n[+] Paper Trading Cycle Complete: Status = {res.get('status')}")
 
-# ==========================================
-# STEP 9 : Weekly Report
-# ==========================================
 
-now = datetime.now(ZoneInfo("Asia/Kolkata"))
+def handle_sync(args, db):
+    gsheets = GoogleSheetsSync(db_manager=db)
+    print("\n[*] Synchronizing local records with Google Sheets...")
+    res = gsheets.sync_all()
+    print(f"\n[+] Sync Result: {res}")
 
-if (
-    now.weekday() == 4            # Friday
-    and current_session() == "afternoon"
-    and not weekly_report_sent()
-):
 
-    notify_weekly()
+def handle_report(args, db):
+    reporter = PerformanceReporter(db)
+    report_text = reporter.generate_daily_summary()
+    print("\n" + report_text + "\n")
 
-    mark_weekly_report_sent()
 
-log("Telegram Notifications Sent")
-log("ATLAS Finished Successfully")
+def handle_status(args, db):
+    reporter = PerformanceReporter(db)
+    collector = MarketDataCollector(db)
+    report_text = reporter.generate_daily_summary()
+    print("\n" + report_text)
+
+    coverage = collector.get_data_coverage_stats()
+    healthy = (coverage["Status"] == "HEALTHY").sum()
+    print(f"\n[*] Local Market Data Coverage: {healthy}/{len(coverage)} stocks healthy.")
+    latest_date = db.get_latest_market_date()
+    print(f"[*] Last Market Data Date in DB: {latest_date or 'No data'}")
+    print(f"[*] Authoritative SQLite DB: {CONFIG.db_path}\n")
+
+
+def handle_schedule(args, db):
+    scheduler = AtlasScheduler(db)
+    print("\n[*] Starting ATLAS V2 automated scheduler...")
+    scheduler.start_scheduler()
+
+
+def main():
+    setup_logging()
+    db = DatabaseManager()
+
+    parser = argparse.ArgumentParser(
+        description="ATLAS V2 - Automated Nifty 50 Swing Paper Trading System",
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["collect", "scan", "backtest", "paper", "sync", "report", "status", "schedule"],
+        required=True,
+        help="System execution mode"
+    )
+    parser.add_argument("--date", type=str, default=None, help="Target date in YYYY-MM-DD format")
+    parser.add_argument("--period", type=str, default="3y", help="Historical data period (e.g. 1mo, 6mo, 1y, 2y, 3y)")
+    parser.add_argument("--start-date", type=str, default=None, help="Simulation start date (YYYY-MM-DD)")
+    parser.add_argument("--end-date", type=str, default=None, help="Simulation end date (YYYY-MM-DD)")
+
+    args = parser.parse_args()
+
+    mode_map = {
+        "collect": handle_collect,
+        "scan": handle_scan,
+        "backtest": handle_backtest,
+        "paper": handle_paper,
+        "sync": handle_sync,
+        "report": handle_report,
+        "status": handle_status,
+        "schedule": handle_schedule
+    }
+
+    handler = mode_map.get(args.mode)
+    if handler:
+        handler(args, db)
+    else:
+        parser.print_help()
+
 
 if __name__ == "__main__":
-
-    try:
-
-        if not should_run():
-
-            print(
-                "Outside trading window. Exiting..."
-            )
-
-        elif already_ran():
-
-            print(
-                "ATLAS already executed for this session."
-            )
-
-        else:
-
-            print(
-                "BTST trading window detected."
-            )
-
-            run_daily()
-
-            mark_run()
-
-    except Exception as error:
-
-        log_error(error)
-
-        raise 
+    main()
