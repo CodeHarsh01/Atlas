@@ -1,27 +1,30 @@
 """
 ATLAS V2 - Scheduling & Automation Module (Google Sheets Only Architecture)
 Orchestrates the complete automated trading pipeline:
-1. Daily market data collection & validation
-2. Scanner signal generation
-3. Position management & exit executions
-4. Signal execution at next session open
-5. Equity snapshots
-6. Google Sheets synchronization (Sole Database)
-7. Performance reporting
-8. Real-time Telegram notification delivery
+1. Market holiday and weekend filtering via NSEMarketCalendar
+2. Daily market data collection & validation
+3. Scanner signal generation
+4. Position management & exit executions
+5. Signal execution at next session open
+6. Equity snapshots
+7. Google Sheets synchronization (Sole Database)
+8. Performance reporting (Daily & Weekly)
+9. Real-time Telegram notification delivery
 Includes APScheduler integration (Asia/Kolkata timezone) and Windows 10 Task Scheduler generation.
 """
 
 import sys
 import logging
-from datetime import datetime
+from datetime import datetime, date
 from typing import Dict, Any, Optional
 import pytz
 from apscheduler.schedulers.blocking import BlockingScheduler
+from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from config.settings import CONFIG
 from modules.google_sheets import GoogleSheetsStorage
+from modules.market_calendar import NSEMarketCalendar
 from modules.data_collector import MarketDataCollector
 from modules.strategy import TrendBreakoutStrategy
 from modules.paper_trader import PaperTradingEngine
@@ -34,8 +37,14 @@ logger = logging.getLogger("ATLAS.SCHEDULER")
 class AtlasScheduler:
     """Coordinates daily pipeline workflows, Google Sheets persistence, and Telegram alerts."""
 
-    def __init__(self, storage: Optional[GoogleSheetsStorage] = None, notifier: Optional[TelegramNotifier] = None):
+    def __init__(
+        self,
+        storage: Optional[GoogleSheetsStorage] = None,
+        notifier: Optional[TelegramNotifier] = None,
+        calendar: Optional[NSEMarketCalendar] = None
+    ):
         self.storage = storage or GoogleSheetsStorage()
+        self.calendar = calendar or NSEMarketCalendar()
         self.collector = MarketDataCollector(self.storage)
         self.strategy = TrendBreakoutStrategy(storage=self.storage)
         self.trader = PaperTradingEngine(storage=self.storage)
@@ -46,12 +55,21 @@ class AtlasScheduler:
     def run_daily_pipeline(self, target_date: Optional[str] = None) -> Dict[str, Any]:
         """
         Executes one complete end-to-end paper trading pipeline cycle:
-        Collect Data -> Scan Universe -> Exit Positions -> Execute Entries -> Snapshot -> Telegram -> Verify.
+        Holiday Check -> Collect Data -> Scan Universe -> Exit Positions -> Execute Entries -> Snapshot -> Telegram -> Verify.
         """
         run_date = target_date or datetime.now(self.timezone).strftime("%Y-%m-%d")
         logger.info("=======================================================")
         logger.info("STARTING ATLAS V2 DAILY PIPELINE FOR DATE: %s", run_date)
         logger.info("=======================================================")
+
+        # Step 0: Check NSE Market Calendar (Holidays & Weekends)
+        run_dt = datetime.strptime(run_date, "%Y-%m-%d").date()
+        if not self.calendar.is_trading_day(run_dt):
+            reason = self.calendar.get_holiday_reason(run_dt) or "Non-trading day"
+            msg = f"NSE Market is closed on {run_date} ({reason}). Skipping trading pipeline."
+            logger.info(msg)
+            self.notifier.notify_no_trade_day(run_date, f"Market closed: {reason}")
+            return {"date": run_date, "status": "MARKET_CLOSED", "reason": reason}
 
         # Idempotency check: Don't repeat if already successfully completed today
         if self.storage.has_execution_completed(run_date, "DAILY_PIPELINE"):
@@ -106,7 +124,6 @@ class AtlasScheduler:
             signals_df = self.storage.get_latest_signals()
             entered_trades = []
             if not signals_df.empty:
-                # Find prior date signals that were BUY
                 prior_signals = signals_df[(signals_df["Date"] < run_date) & (signals_df["Signal"] == "BUY")]
                 if not prior_signals.empty:
                     prior_date = prior_signals["Date"].max()
@@ -130,7 +147,6 @@ class AtlasScheduler:
             print("\n" + report_text + "\n")
 
             # Step 7: Telegram EOD Portfolio Summary
-            portfolio_state = self.storage.get_portfolio_state()
             completed = self.storage.get_completed_trades()
             pnls = [t["net_pnl"] for t in completed]
             wins = [p for p in pnls if p > 0]
@@ -174,24 +190,45 @@ class AtlasScheduler:
 
         return pipeline_summary
 
-    def start_scheduler(self, hour: int = 16, minute: int = 15) -> None:
-        """
-        Starts APScheduler blocking scheduler.
-        Runs Monday through Friday at specified IST time (default 16:15 IST, post NSE close).
-        """
-        scheduler = BlockingScheduler(timezone=self.timezone)
-        trigger = CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=self.timezone)
+    def run_weekly_reporting(self, as_of_date: Optional[str] = None) -> Dict[str, Any]:
+        """Generates weekly performance summary and delivers Friday EOD Telegram report."""
+        ref_date = as_of_date or datetime.now(self.timezone).strftime("%Y-%m-%d")
+        logger.info("Generating weekly performance summary report for %s...", ref_date)
+        report_text, summary = self.reporter.generate_weekly_summary(as_of_date=ref_date)
+        print("\n" + report_text + "\n")
+        self.notifier.notify_weekly_performance(summary)
+        self.storage.log_event("SCHEDULER", "WEEKLY_REPORT", "SUCCESS", f"Weekly report generated as of {ref_date}")
+        return summary
 
-        scheduler.add_job(
+    def build_scheduler(self, blocking: bool = True, hour: int = 16, minute: int = 15):
+        """Builds APScheduler instance configured for Mon-Fri daily run and Friday weekly report."""
+        sched = BlockingScheduler(timezone=self.timezone) if blocking else BackgroundScheduler(timezone=self.timezone)
+
+        daily_trigger = CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, timezone=self.timezone)
+        sched.add_job(
             self.run_daily_pipeline,
-            trigger=trigger,
+            trigger=daily_trigger,
             id="atlas_v2_daily_job",
             name="ATLAS V2 Daily Trading Pipeline",
             misfire_grace_time=3600
         )
 
-        logger.info("APScheduler initialized: Scheduled Mon-Fri at %02d:%02d IST.", hour, minute)
-        print(f"[*] ATLAS V2 Scheduler Active: Running Monday-Friday at {hour:02d}:{minute:02d} IST.")
+        weekly_trigger = CronTrigger(day_of_week="fri", hour=16, minute=45, timezone=self.timezone)
+        sched.add_job(
+            self.run_weekly_reporting,
+            trigger=weekly_trigger,
+            id="atlas_v2_weekly_job",
+            name="ATLAS V2 Weekly Performance Report",
+            misfire_grace_time=3600
+        )
+
+        return sched
+
+    def start_scheduler(self, hour: int = 16, minute: int = 15) -> None:
+        """Starts blocking scheduler."""
+        scheduler = self.build_scheduler(blocking=True, hour=hour, minute=minute)
+        logger.info("APScheduler initialized: Scheduled Mon-Fri at %02d:%02d IST, Fri 16:45 IST.", hour, minute)
+        print(f"[*] ATLAS V2 Scheduler Active: Mon-Fri {hour:02d}:{minute:02d} IST | Fri 16:45 IST Weekly.")
         print("[*] Press Ctrl+C to stop.")
 
         try:

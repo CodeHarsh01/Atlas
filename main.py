@@ -144,6 +144,27 @@ def handle_schedule(args, storage, notifier):
     scheduler.start_scheduler()
 
 
+def handle_weekly(args, storage, notifier):
+    scheduler = AtlasScheduler(storage=storage, notifier=notifier)
+    print(f"\n[*] Generating Weekly Performance & Risk Audit (Date: {args.date or 'today'})...")
+    summary = scheduler.run_weekly_reporting(as_of_date=args.date)
+    print(f"[+] Weekly report generated and notified. Realized P&L: ₹{summary.get('weekly_realized_pnl', 0.0):+,.2f}")
+
+
+def handle_server(args, storage, notifier):
+    from server import run_server
+    port = args.port or 8080
+    print(f"\n[*] Starting ATLAS V2 Cloud Daemon Server on port {port}...")
+    run_server(port=port)
+
+
+def handle_health(args, storage, notifier):
+    from health_check import check_health
+    port = args.port or 8080
+    code = check_health(port=port)
+    sys.exit(code)
+
+
 def handle_test_telegram(args, storage, notifier):
     print("\n[*] Testing Telegram Notification Delivery...")
     if not notifier.is_configured:
@@ -169,7 +190,7 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["collect", "scan", "backtest", "paper", "sync", "report", "status", "schedule", "test-telegram"],
+        choices=["collect", "scan", "backtest", "paper", "sync", "report", "weekly", "status", "schedule", "server", "health", "test-telegram"],
         required=True,
         help="System execution mode"
     )
@@ -177,6 +198,7 @@ def main():
     parser.add_argument("--period", type=str, default="3y", help="Historical data period (e.g. 1mo, 6mo, 1y, 2y, 3y)")
     parser.add_argument("--start-date", type=str, default=None, help="Simulation start date (YYYY-MM-DD)")
     parser.add_argument("--end-date", type=str, default=None, help="Simulation end date (YYYY-MM-DD)")
+    parser.add_argument("--port", type=int, default=8080, help="Port for cloud server / health check (default 8080)")
 
     args = parser.parse_args()
 
@@ -187,8 +209,11 @@ def main():
         "paper": handle_paper,
         "sync": handle_sync,
         "report": handle_report,
+        "weekly": handle_weekly,
         "status": handle_status,
         "schedule": handle_schedule,
+        "server": handle_server,
+        "health": handle_health,
         "test-telegram": handle_test_telegram
     }
 

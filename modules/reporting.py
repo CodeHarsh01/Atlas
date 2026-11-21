@@ -1,10 +1,11 @@
 """
-ATLAS V2 - Daily Reporting Module (Google Sheets Architecture)
+ATLAS V2 - Daily & Weekly Reporting Module (Google Sheets Architecture)
 Generates clean terminal and text reports of bot status, virtual portfolio,
 open positions, recent trade history, and daily scanner signals directly from Google Sheets.
 """
 
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
+from datetime import datetime, timedelta
 import pandas as pd
 from tabulate import tabulate
 
@@ -13,7 +14,7 @@ from modules.google_sheets import GoogleSheetsStorage
 
 
 class PerformanceReporter:
-    """Generates structured daily summary reports from Google Sheets records."""
+    """Generates structured daily and weekly summary reports from Google Sheets records."""
 
     def __init__(self, storage: Optional[GoogleSheetsStorage] = None):
         self.storage = storage or GoogleSheetsStorage()
@@ -92,3 +93,95 @@ class PerformanceReporter:
 
         lines.append("=" * 78)
         return "\n".join(lines)
+
+    def generate_weekly_summary(self, as_of_date: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+        """
+        Generates an auditable weekly performance report.
+        Summarizes week-to-date returns, closed trades during the week, and active exposure.
+        Returns a tuple of (formatted_report_text, summary_dict).
+        """
+        ref_dt = datetime.strptime(as_of_date, "%Y-%m-%d") if as_of_date else datetime.now()
+        # Find start of current week (Monday)
+        start_of_week = ref_dt - timedelta(days=ref_dt.weekday())
+        start_of_week_str = start_of_week.strftime("%Y-%m-%d")
+        end_of_week_str = ref_dt.strftime("%Y-%m-%d")
+
+        state = self.storage.get_portfolio_state()
+        open_pos = state["open_positions"]
+        completed = self.storage.get_completed_trades()
+
+        # Filter trades closed during this week
+        weekly_trades = [
+            t for t in completed
+            if str(t.get("exit_date", "")) >= start_of_week_str and str(t.get("exit_date", "")) <= end_of_week_str
+        ]
+
+        weekly_pnls = [t.get("net_pnl", 0.0) for t in weekly_trades]
+        weekly_realized = sum(weekly_pnls)
+        weekly_wins = [p for p in weekly_pnls if p > 0]
+        weekly_losses = [p for p in weekly_pnls if p < 0]
+        weekly_win_rate = (len(weekly_wins) / len(weekly_trades) * 100.0) if weekly_trades else 0.0
+
+        # Unrealized PnL of active positions
+        unrealized = 0.0
+        for p in open_pos:
+            df = self.storage.get_market_data(p["symbol"])
+            curr_p = float(df.iloc[-1]["Close"]) if not df.empty else p["entry_price"]
+            unrealized += round((curr_p - p["entry_price"]) * p["quantity"], 2)
+
+        total_equity = state["starting_capital"] + state["realized_pnl"] + unrealized
+        overall_net_pnl = state["realized_pnl"] + unrealized
+        overall_return_pct = (overall_net_pnl / state["starting_capital"]) * 100.0
+
+        best_trade = max(weekly_trades, key=lambda x: x.get("net_pnl", 0.0)) if weekly_trades else None
+        worst_trade = min(weekly_trades, key=lambda x: x.get("net_pnl", 0.0)) if weekly_trades else None
+
+        summary_dict = {
+            "week_start": start_of_week_str,
+            "week_end": end_of_week_str,
+            "starting_capital": state["starting_capital"],
+            "total_equity": total_equity,
+            "available_cash": state["available_cash"],
+            "weekly_realized_pnl": weekly_realized,
+            "weekly_trades_count": len(weekly_trades),
+            "weekly_win_rate": weekly_win_rate,
+            "overall_realized_pnl": state["realized_pnl"],
+            "unrealized_pnl": unrealized,
+            "overall_net_pnl": overall_net_pnl,
+            "overall_return_pct": overall_return_pct,
+            "open_positions_count": len(open_pos),
+            "best_trade": best_trade,
+            "worst_trade": worst_trade
+        }
+
+        lines = [
+            "=" * 78,
+            "          ATLAS V2 - WEEKLY PERFORMANCE & RISK AUDIT REPORT          ",
+            "=" * 78,
+            f" Period          : {start_of_week_str} to {end_of_week_str}",
+            f" Generated At    : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f" Storage Backend : Google Sheets (Sole Database)",
+            "-" * 78,
+            " [WEEKLY TRADING SUMMARY]",
+            f" Trades Closed This Week : {len(weekly_trades)}",
+            f" Weekly Realized P&L     : ₹{weekly_realized:+,.2f}",
+            f" Weekly Win Rate         : {weekly_win_rate:.1f}% ({len(weekly_wins)}W / {len(weekly_losses)}L)",
+        ]
+
+        if best_trade:
+            lines.append(f" Best Weekly Trade       : {best_trade.get('symbol')} (+₹{best_trade.get('net_pnl', 0.0):.2f})")
+        if worst_trade and worst_trade.get("net_pnl", 0.0) < 0:
+            lines.append(f" Largest Weekly Loss     : {worst_trade.get('symbol')} (₹{worst_trade.get('net_pnl', 0.0):.2f})")
+
+        lines.extend([
+            "-" * 78,
+            " [CURRENT PORTFOLIO STATE]",
+            f" Total Account Equity    : ₹{total_equity:,.2f}",
+            f" Available Cash Balance  : ₹{state['available_cash']:,.2f}",
+            f" Active Open Positions   : {len(open_pos)} / {CONFIG.max_open_positions}",
+            f" Unrealized Open P&L     : ₹{unrealized:+,.2f}",
+            f" Cumulative Net Return   : {overall_return_pct:+.2f}% (₹{overall_net_pnl:+,.2f})",
+            "=" * 78
+        ])
+
+        return "\n".join(lines), summary_dict

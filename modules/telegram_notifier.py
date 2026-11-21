@@ -256,6 +256,44 @@ class TelegramNotifier:
         )
         return self.send_message(msg)
 
+    def notify_weekly_performance(self, summary: Dict[str, Any]) -> bool:
+        """Event 13: Weekly performance report on Friday market close."""
+        pnl = summary.get("weekly_realized_pnl", 0.0)
+        pnl_icon = "🟢" if pnl >= 0 else "🔴"
+        best = summary.get("best_trade")
+        best_str = f"{best['symbol']} (+₹{best['net_pnl']:.2f})" if best else "None"
+
+        msg = (
+            f"{pnl_icon} <b>[ATLAS V2] Weekly Performance Report</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🗓️ <b>Week:</b> {html.escape(str(summary.get('week_start', '')))} to {html.escape(str(summary.get('week_end', '')))}\n"
+            f"💼 <b>Total Equity:</b> ₹{summary.get('total_equity', 10000.0):,.2f}\n"
+            f"💵 <b>Cash Balance:</b> ₹{summary.get('available_cash', 10000.0):,.2f}\n"
+            f"📊 <b>Weekly Realized P&L:</b> ₹{pnl:+,.2f}\n"
+            f"🎯 <b>Closed Trades This Week:</b> {summary.get('weekly_trades_count', 0)}\n"
+            f"🏆 <b>Weekly Win Rate:</b> {summary.get('weekly_win_rate', 0.0):.1f}%\n"
+            f"🥇 <b>Best Trade:</b> {html.escape(best_str)}\n"
+            f"📂 <b>Active Open Positions:</b> {summary.get('open_positions_count', 0)}\n"
+            f"📈 <b>Overall Return:</b> {summary.get('overall_return_pct', 0.0):+.2f}%\n"
+            f"🛡️ <i>Google Sheets Single Source of Truth</i>"
+        )
+        return self.send_message(msg)
+
+    def notify_server_started(self, details: Dict[str, Any]) -> bool:
+        """Event 14: Automated cloud daemon startup alert."""
+        msg = (
+            f"⚡ <b>[ATLAS V2] Cloud Trading Daemon Started</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🌐 <b>Host/Port:</b> {html.escape(str(details.get('host', '0.0.0.0')))}:{details.get('port', 8080)}\n"
+            f"🕒 <b>Timezone:</b> {html.escape(str(details.get('timezone', 'Asia/Kolkata')))}\n"
+            f"⏰ <b>Daily Run Schedule:</b> Mon-Fri 16:15 IST\n"
+            f"📊 <b>Weekly Report:</b> Friday 16:45 IST\n"
+            f"🛡️ <b>Database:</b> Google Sheets ('{html.escape(str(details.get('sheet_name', 'ATLAS_V2_PaperTrading')))}')\n"
+            f"🤖 <b>Paper Broker:</b> Active (Strict Zero Real Money)\n"
+            f"🚀 <i>System ready and listening for health checks.</i>"
+        )
+        return self.send_message(msg)
+
     def send_test_message(self) -> Tuple[bool, str]:
         """Validates Telegram bot connectivity with an immediate test ping."""
         if not self.is_configured:

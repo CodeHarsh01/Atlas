@@ -151,38 +151,64 @@ python main.py --mode paper
 # 5. Run Historical Backtesting (2+ Years)
 python main.py --mode backtest
 
-# 6. Synchronize Dashboard and Settings to Google Sheets
-python main.py --mode sync
+# 6. Cloud Server & Automated Daemon Deployment
+python main.py --mode server        # Starts headless HTTP health server & background APScheduler
+python main.py --mode health        # Validates HTTP health endpoint (/health)
+python main.py --mode weekly        # Generates weekly performance audit and Telegram report
 
-# 7. Generate Formatted Terminal Summary Report
-python main.py --mode report
-
-# 8. Run Foreground Automated Scheduler (Mon-Fri 16:15 IST)
+# 7. Foreground Automated Scheduler (Mon-Fri 16:15 IST)
 python main.py --mode schedule
 
-# 9. Launch the Web Trading Terminal
+# 8. Launch the Web Trading Terminal
 streamlit run dashboard.py
 ```
 
 ---
 
-## 6. Windows 10 Task Scheduler Automation
+## 6. Automated Cloud Deployment (Docker, PaaS, VPS)
 
-To schedule ATLAS V2 to run automatically every weekday at 16:15 IST (after NSE market close):
+ATLAS V2 is packaged for 24/7 cloud server operation.
 
-1. Open **Windows PowerShell as Administrator**.
-2. Run:
-   ```powershell
-   schtasks /create /tn "AtlasV2_DailyPaperTrading" /tr "python c:\Users\user\Desktop\Atlas\main.py --mode paper" /sc weekly /d MON,TUE,WED,THU,FRI /st 16:15 /f
-   ```
-3. To verify:
-   ```powershell
-   schtasks /query /tn "AtlasV2_DailyPaperTrading"
-   ```
+### Running via Docker Compose:
+```bash
+docker compose up -d --build
+```
+The container:
+- Sets the system timezone to `Asia/Kolkata`
+- Exposes port 8080 with `/health` and `/status` endpoints
+- Automatically runs daily EOD paper trading at 16:15 IST (Mon-Fri) and weekly audits on Friday at 16:45 IST
+- Integrates continuous container health checks using `health_check.py`
+
+### Testing Container Health:
+```bash
+python health_check.py
+# Or via curl:
+curl http://localhost:8080/health
+```
+
+For complete cloud deployment guides on Render, Railway, Linux VPS systemd, and AWS, see **[DEPLOYMENT.md](file:///c:/Users/user/Desktop/Atlas/DEPLOYMENT.md)**.
 
 ---
 
-## 7. Running the Test Suite
+## 7. Modular Broker Interface
+
+ATLAS V2 features a decoupled broker abstraction layer in `modules/broker_interface.py`:
+- `BaseBroker`: Abstract interface defining `connect()`, `place_order()`, `get_positions()`, `get_account_balance()`, `close_position()`.
+- `PaperBroker`: Concrete simulated broker executing orders purely against virtual capital and persisting state in Google Sheets.
+- Prepared for future live broker integrations without altering the core strategy engine or risk manager.
+
+---
+
+## 8. NSE Market Calendar & Holiday Handling
+
+The `NSEMarketCalendar` module (`modules/market_calendar.py`):
+- Embeds official gazetted NSE trading holidays for 2024 through 2027.
+- Automatically skips execution on weekends and market holidays.
+- Notifies via Telegram that the market is closed and preserves capital.
+
+---
+
+## 9. Running the Test Suite
 
 Run the full pytest suite:
 

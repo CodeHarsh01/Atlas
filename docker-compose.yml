@@ -1,0 +1,35 @@
+# ==============================================================================
+# ATLAS V2 - Docker Compose Configuration
+# ==============================================================================
+services:
+  atlas-trader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: atlas_v2_paper_trader
+    restart: always
+    environment:
+      - PORT=8080
+      - HOST=0.0.0.0
+      - TZ=Asia/Kolkata
+      - GOOGLE_SHEET_NAME=${GOOGLE_SHEET_NAME:-ATLAS_V2_PaperTrading}
+      - GOOGLE_APPLICATION_CREDENTIALS=${GOOGLE_APPLICATION_CREDENTIALS:-config/google_credentials.json}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - TELEGRAM_ENABLED=${TELEGRAM_ENABLED:-true}
+      - INITIAL_CAPITAL=${INITIAL_CAPITAL:-10000}
+      - RISK_PER_TRADE_PCT=${RISK_PER_TRADE_PCT:-0.5}
+      - MAX_OPEN_POSITIONS=${MAX_OPEN_POSITIONS:-3}
+      - MAX_HOLDING_DAYS=${MAX_HOLDING_DAYS:-15}
+    ports:
+      - "8080:8080"
+    volumes:
+      # Mount service account credentials and logs safely
+      - ./config:/app/config:ro
+      - ./logs:/app/logs:rw
+    healthcheck:
+      test: ["CMD", "python", "health_check.py"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
