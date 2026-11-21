@@ -1,294 +1,212 @@
 # ATLAS V2 – Automated Nifty 50 Swing Paper Trading System
 
-**ATLAS V2** is a quantitative, automated **paper trading** system designed specifically for Indian equities (NSE Nifty 50 constituent stocks). It implements an end-to-end disciplined swing trading architecture featuring automated daily market data collection, multi-factor trend and breakout scanning, fractional-risk position sizing, realistic order execution simulation (accounting for gap-openings, intraday trigger order, slippage, and transaction costs), crash-safe SQLite persistence, an interactive Streamlit terminal, and Google Sheets synchronization.
+**ATLAS V2** is a quantitative, automated **paper trading** system designed specifically for Indian equities (NSE Nifty 50 constituent stocks).
 
-> [!IMPORTANT]
-> **Strictly Paper Trading Only:** This system operates entirely with simulated virtual capital. It never connects to a real broker, never places real exchange orders, never requests broker credentials, and never uses real money.
+In this architecture:
+- **Google Sheets is the ONLY persistent database and single source of truth.** SQLite has been completely removed.
+- **Telegram Bot API delivers real-time audit notifications** directly to your phone/desktop for all trading events.
+- **Zero Real Money:** All trades are strictly virtual paper trades simulated with fractional-risk money management, conservative slippage, and Indian delivery transaction costs.
 
 ---
 
 ## 1. System Architecture & Strategy Logic
 
-### Trading Strategy: Trend + Breakout (Long Only)
-The bot trades only in the direction of the broader market trend, entering high-momentum breakouts with institutional volume expansion:
+```
+   ┌─────────────────────────────────────────────────────────────┐
+   │             ATLAS V2 AUTOMATED TRADING PIPELINE             │
+   └──────────────────────────────┬──────────────────────────────┘
+                                  │
+         1. Daily Market Data Collection (yfinance batch)
+                                  │
+         2. Broader Trend Filter (Nifty 50 Index > EMA 50)
+                                  │
+         3. Stock Universe Scan (20D Breakout + Vol > 1.5x)
+                                  │
+         4. Order Sizing (0.5% Risk of Virtual Equity)
+                                  │
+         5. Next-Session Open Execution (with Slippage & Costs)
+                                  │
+         6. Write & Verify to GOOGLE SHEETS (Sole Database)
+            ├── Dashboard          ├── Market Data
+            ├── Trade Log          ├── Equity Curve
+            ├── Open Positions     ├── System Logs
+            ├── Daily Signals      ├── Settings
+            └──────────────────────┴── Execution History
+                                  │
+         7. Real-Time TELEGRAM Alerts (Official Bot API)
+            └── 12 Automated Events: Scans, Fills, Exits, EOD Summary
+```
 
-1. **Market Trend Filter:**
-   - Benchmark: Nifty 50 Index (`^NSEI`).
-   - Condition: Index closing price must be strictly above its 50-day EMA (`Close > EMA 50`). If the market is bearish or sideways below EMA 50, all new buy signals across all stocks are suppressed to protect virtual cash.
-2. **Individual Stock Setup Criteria:**
-   - **Trend Alignment:** Stock closing price must be above its 50-day EMA (`Close > EMA 50`), and `EMA 50 > EMA 200` (Golden trend regime).
-   - **Momentum Filter:** 14-period Wilder's RSI must be between **50.0 and 70.0** (healthy positive momentum without being overbought).
-   - **Multi-Week Breakout:** Closing price must break above the **highest high of the previous 20 trading sessions** (`Close > Max(High[T-20 : T-1])`). *Calculated strictly excluding the current day's high to eliminate look-ahead bias.*
-   - **Volume Expansion:** Session volume must exceed **1.5× the 20-day average volume** (`Volume > 1.5 * SMA(Volume, 20)`).
-   - **Data Validation:** All OHLCV values must pass sanity checks.
-3. **Execution Rules (Zero Look-Ahead Bias):**
-   - **Next-Session Open Entry:** Orders are NOT filled at the closing price of the signal date. They are executed at the **opening price of the next trading session**, with conservative slippage applied (`Open * (1 + 0.05%)`).
-   - **Dynamic Stop-Loss:** Calculated at entry: `Stop Loss = Entry Price - (2 × ATR 14 from signal date)`.
-   - **Profit Target (1:2 Risk-Reward):** `Target = Entry Price + (2 × (Entry Price - Stop Loss))`.
-   - **Position Sizing:** Risks exactly 0.5% of total virtual equity per trade:
-     $$\text{Target Risk} = \text{Equity} \times 0.5\%$$
-     $$\text{Quantity} = \lfloor \frac{\text{Target Risk}}{\text{Entry Price} - \text{Stop Loss}} \rfloor$$
-     Enforces: Maximum 3 concurrent open positions, maximum 2.0% cumulative portfolio risk, and available cash limits.
-4. **Exit Logic:**
-   - **Opening Gap Down:** If market opens below stop-loss, position exits at the open price.
-   - **Opening Gap Up:** If market opens above target, position exits at the open price.
-   - **Simultaneous Touch:** If both Stop-Loss and Target are touched during the same daily candle, the system conservatively assumes the **stop-loss was hit first**.
-   - **Normal Trigger:** Intraday `Low <= Stop Loss` or `High >= Target`.
-   - **Time-Based Exit:** If neither SL nor Target is hit within **15 trading sessions**, the position exits at market close.
-   - **Transaction Cost Accounting:** Accounts for estimated Indian equity delivery charges (STT, exchange fees, SEBI charges, stamp duty) and slippage.
+### Strategy Criteria (Long Only):
+1. **Market Trend Filter:** Nifty 50 index closing price must be strictly above its 50-day EMA (`^NSEI Close > EMA 50`). If bearish, zero trades are forced and cash remains 100% protected.
+2. **Stock Trend Alignment:** Stock closing price above its 50-day EMA, and `EMA 50 > EMA 200` (Golden trend regime).
+3. **Momentum Filter:** 14-period Wilder's RSI between **50.0 and 70.0** (healthy momentum without being overbought).
+4. **Multi-Week Breakout:** Closing price breaks above the **highest high of the previous 20 trading sessions** (`Close > Max(High[T-20 : T-1])`). *Calculated strictly excluding the current day's high to eliminate look-ahead bias.*
+5. **Volume Expansion:** Session volume > **1.5× 20-day average volume** (`Volume > 1.5 * SMA(Volume, 20)`).
+6. **Execution Rules (Next Session Open):** Orders execute at the **opening price of the next trading session** with slippage (`Open * (1 + 0.05%)`).
+7. **Stop-Loss & 1:2 Target:**
+   $$\text{Stop Loss} = \text{Entry Price} - (2 \times \text{ATR}_{14})$$
+   $$\text{Target} = \text{Entry Price} + (2 \times (\text{Entry Price} - \text{Stop Loss}))$$
+8. **Position Sizing:** Risks strictly 0.5% of total virtual equity per trade. Enforces max 3 open positions, max 2.0% portfolio risk, and available cash limits.
+9. **Exit Hierarchy:** Opening gap-down below stop-loss exits at Open; opening gap-up above target exits at Open; simultaneous touch of SL and Target assumes **Stop-Loss hit first** (conservative rule); maximum holding period of 15 trading days.
 
 ---
 
-## 2. Directory Structure
+## 2. Google Sheets Single Source of Truth
 
-```text
-Atlas/
-├── config/
-│   ├── settings.py           # Centralized dataclass configuration & .env loader
-│   └── nifty50_stocks.py     # Nifty 50 constituent tickers (.NS) & update tools
-├── data/                     # Historical market data storage
-├── database/
-│   └── atlas_v2.db           # Authoritative SQLite single source of truth
-├── logs/
-│   └── atlas_v2.log          # Auditable event logging
-├── modules/
-│   ├── data_collector.py     # Batch OHLCV downloader with sanity validation
-│   ├── indicators.py         # EMA, RSI, ATR, Volume SMA, rolling breakout
-│   ├── strategy.py           # TrendBreakoutStrategy & scoring engine
-│   ├── paper_trader.py       # Position sizing, execution, gap & exit logic
-│   ├── backtester.py         # Event-driven backtester with In/Out sample split
-│   ├── google_sheets.py      # Batch synchronization with Google Sheets API
-│   ├── reporting.py          # Terminal & markdown report generators
-│   └── scheduler.py          # APScheduler & Windows Task Scheduler generator
-├── tests/
-│   ├── test_indicators.py    # Unit tests for indicators & no lookahead
-│   ├── test_strategy.py      # Unit tests for breakout conditions
-│   ├── test_paper_trader.py  # Unit tests for sizing, gaps, simultaneous touch
-│   └── test_backtester.py    # Unit tests for metric calculations
-├── main.py                   # Unified CLI entry point
-├── dashboard.py              # Interactive Streamlit financial terminal
-├── requirements.txt          # Python dependencies
-├── .env.example              # Environment variables template
-├── .gitignore                # Git ignore rules
-└── README.md                 # Complete documentation
-```
+SQLite has been removed. Google Sheets is the sole persistent database.
+
+### The 9 Required Worksheets:
+1. **Dashboard:** High-level executive KPI cards (Starting capital, current equity, available cash, realized P&L, unrealized P&L, net P&L, return %, active open positions, completed trades, win rate, profit factor).
+2. **Trade Log:** Complete historical auditable record of all opened and closed paper trades.
+3. **Open Positions:** Real-time active positions with live mark-to-market prices, dynamic stop loss, target, and unrealized returns.
+4. **Daily Signals:** Daily universe scan results with indicator snapshots (EMA50, EMA200, RSI, ATR, Volume, 20D High, Rank Score, and exact reason for signal).
+5. **Market Data:** Reference log of collected daily session data.
+6. **Equity Curve:** Daily historical equity snapshots and drawdown tracking.
+7. **System Logs:** Auditable log of all pipeline events, errors, and warnings.
+8. **Settings:** Authoritative system configuration parameters synced directly with `.env`.
+9. **Execution History:** Unique Execution IDs, run dates, modes, lifecycle status (`STARTED`, `COMPLETED`, `FAILED`), and Telegram delivery status.
+
+### Reliability & Idempotency Features:
+- **Write Verification:** Important trade writes are verified by reading back the saved records from Google Sheets before confirmation.
+- **Idempotency:** Checks `Execution History` so daily runs cannot duplicate trades or deduct capital twice.
+- **Crash Recovery:** If your machine restarts, portfolio balances and active positions are reconstructed directly from the `Trade Log` and `Open Positions` sheets.
+- **Batching & Quota Handling:** API calls use batch operations and exponential backoff retry logic to respect Google API rate limits.
 
 ---
 
-## 3. Installation & Setup (Windows 10 / PowerShell)
+## 3. Telegram Notification Integration
 
-### Step 1: Open Windows PowerShell
-Navigate to the project root directory:
-```powershell
-cd c:\Users\user\Desktop\Atlas
-```
+ATLAS V2 integrates with the official Telegram Bot API to send instant trading alerts directly to your personal chat or channel.
 
-### Step 2: Install Python Dependencies
-Ensure Python 3.11+ is installed. Install all dependencies via `pip`:
-```powershell
-pip install -r requirements.txt
-```
-
-### Step 3: Configure Environment Variables
-Create your local `.env` configuration file from the template:
-```powershell
-Copy-Item .env.example .env
-```
-Default parameters in `.env`:
-```ini
-STARTING_CAPITAL=10000.0
-RISK_PER_TRADE_PCT=0.005
-MAX_OPEN_POSITIONS=3
-MAX_HOLDING_DAYS=15
-ENABLE_GOOGLE_SHEETS_SYNC=False
-```
+### 12 Automated Notification Events:
+1. **Daily Scan Started:** Alert with date and target universe.
+2. **Daily Scan Completed:** Number of stocks scanned and buy signals found.
+3. **Buy Signals Detected:** Breakdown of eligible stocks, prices, RSI, and rank scores.
+4. **Paper Trade Opened:** Symbol, quantity, entry price, stop-loss, target, and risk amount.
+5. **Trade Exited:** Exit price, reason (SL, Target, Gap-down, Max Days), gross P&L, transaction costs, and net P&L.
+6. **Daily Portfolio Summary:** EOD summary of total equity, available cash, realized/unrealized P&L, open positions, win rate, and drawdown.
+7. **No-Trade Day Alert:** Notification when market filter is bearish or breakout conditions are not met (capital preserved).
+8. **Market Data Warning:** Alert on symbol download errors or stale data feeds.
+9. **Google Sheets API Alert:** Alert if Google Sheets encounters an error or timeout.
+10. **System Exception Alert:** Immediate notification if an unexpected exception occurs.
+11. **Crash Recovery Complete:** Notification when portfolio state is successfully recovered after a restart.
+12. **Backtest Completion Summary:** Overall metrics, win rate, profit factor, drawdown, and benchmark return.
 
 ---
 
-## 4. Google Sheets Integration Guide
+## 4. Setting Up Telegram & Google Sheets
 
-ATLAS V2 automatically maintains a synchronized trading spreadsheet named `ATLAS V2 - Trading Database`.
-
-### Step-by-Step Setup:
-1. **Open Google Cloud Console:** Visit [console.cloud.google.com](https://console.cloud.google.com/).
-2. **Create a Project:** Click **New Project** and name it `Atlas-Trading-Bot`.
-3. **Enable APIs:**
-   - Go to **APIs & Services > Library**.
-   - Search for **Google Sheets API** and click **Enable**.
-   - Search for **Google Drive API** and click **Enable**.
-4. **Create a Service Account:**
-   - Go to **APIs & Services > Credentials > Create Credentials > Service Account**.
-   - Give it a name (e.g., `atlas-bot-sync`) and click **Create and Continue**.
-   - Skip role assignment (or select Editor) and click **Done**.
-5. **Generate JSON Key File:**
-   - Click on the newly created service account email.
-   - Go to the **Keys** tab > **Add Key > Create new key > JSON**.
-   - Download the JSON file and save it securely inside `config/credentials.json`.
-6. **Share Google Spreadsheet:**
-   - Create a Google Sheet titled `ATLAS V2 - Trading Database`.
-   - Click **Share** and paste the service account email (e.g., `atlas-bot-sync@...gserviceaccount.com`).
-   - Grant it **Editor** permissions.
-7. **Update `.env`:**
+### A. Telegram Bot Setup (Takes 2 Minutes)
+1. Open Telegram and search for `@BotFather`.
+2. Send `/newbot` and follow the prompts to choose a bot name and username (e.g., `MyAtlasTradingBot`).
+3. Copy the **HTTP API Bot Token** provided by BotFather (e.g., `123456789:ABCDefGhIJKlmNoPQRstuVWXyz`).
+4. Search for `@userinfobot` on Telegram and start it to find your numeric **Id** (e.g., `987654321`).
+5. Open your bot in Telegram and click **Start** (or send any message to it) so it has permission to message you.
+6. Add these to your `.env` file:
    ```ini
-   GOOGLE_SERVICE_ACCOUNT_FILE=config/credentials.json
-   ENABLE_GOOGLE_SHEETS_SYNC=True
+   TELEGRAM_BOT_TOKEN=123456789:ABCDefGhIJKlmNoPQRstuVWXyz
+   TELEGRAM_CHAT_ID=987654321
+   TELEGRAM_ENABLED=true
+   ```
+7. Verify by sending a test alert:
+   ```powershell
+   python main.py --mode test-telegram
    ```
 
-*Note: If you do not configure Google credentials, the entire bot remains 100% operational locally using SQLite as the authoritative source of truth.*
+### B. Google Cloud Service Account Setup
+1. Visit [Google Cloud Console](https://console.cloud.google.com/).
+2. Create a project named `Atlas-Trading-System`.
+3. Enable **Google Sheets API** and **Google Drive API** in **APIs & Services > Library**.
+4. Go to **Credentials > Create Credentials > Service Account** and create an account.
+5. In the Service Account, go to the **Keys** tab, click **Add Key > Create new key > JSON**, and save the file to `config/credentials.json`.
+6. Create a new Google Spreadsheet titled `ATLAS V2 - Trading Database`.
+7. Share the spreadsheet with the service account email address as **Editor**.
+8. In `.env`:
+   ```ini
+   GOOGLE_SERVICE_ACCOUNT_FILE=config/credentials.json
+   GOOGLE_SHEET_NAME=ATLAS V2 - Trading Database
+   ENABLE_GOOGLE_SHEETS_SYNC=True
+   ```
 
 ---
 
 ## 5. Operating Commands (CLI Reference)
 
-Run each command from Windows PowerShell in the project directory:
+All commands run directly in Windows PowerShell from `c:\Users\user\Desktop\Atlas`:
 
-### 1. Check System and Portfolio Status
-Displays virtual equity, available cash, open positions, and local data coverage:
 ```powershell
+# 1. Test Telegram Notification Connection
+python main.py --mode test-telegram
+
+# 2. View Current Bot, Google Sheets & Portfolio Status
 python main.py --mode status
-```
 
-### 2. Collect Historical Market Data
-Downloads daily OHLCV data for all Nifty 50 stocks + `^NSEI` with batch acceleration and validation:
-```powershell
-python main.py --mode collect --period 3y
-```
-
-### 3. Scan Nifty 50 Universe for Breakout Setups
-Evaluates market filter and stock criteria, ranking valid opportunities:
-```powershell
+# 3. Scan Nifty 50 Constituents for Breakout Setups
 python main.py --mode scan
-```
 
-### 4. Execute Complete Paper Trading Cycle
-Executes the full automated daily cycle (evaluates exits, scans setups, fills pending orders at next session Open, records equity snapshots, syncs with Google Sheets):
-```powershell
+# 4. Run One Complete Daily Paper Trading Cycle
 python main.py --mode paper
-```
 
-### 5. Run Historical Backtesting
-Runs backtest simulation across all 50 stocks over 2+ years of historical sessions, printing In-Sample and Out-of-Sample performance reports:
-```powershell
+# 5. Run Historical Backtesting (2+ Years)
 python main.py --mode backtest
-```
 
-### 6. Synchronize with Google Sheets
-Manually syncs trade logs, open positions, signals, equity curve, and audit logs to Google Sheets:
-```powershell
+# 6. Synchronize Dashboard and Settings to Google Sheets
 python main.py --mode sync
-```
 
-### 7. Generate Daily Summary Report
-Outputs a formatted performance summary table:
-```powershell
+# 7. Generate Formatted Terminal Summary Report
 python main.py --mode report
-```
 
-### 8. Run Automated Scheduler (Foreground)
-Runs APScheduler listening for 16:15 IST (Monday to Friday, post NSE market close):
-```powershell
+# 8. Run Foreground Automated Scheduler (Mon-Fri 16:15 IST)
 python main.py --mode schedule
-```
 
----
-
-## 6. Launching the Interactive Streamlit Dashboard
-
-To open the real-time financial trading terminal with charts, open position tracking, and scanner filters:
-
-```powershell
+# 9. Launch the Web Trading Terminal
 streamlit run dashboard.py
 ```
-This automatically launches your web browser at `http://localhost:8501`.
-
-### Dashboard Features:
-- **Live Virtual Capital & Cash Cards:** Real-time equity, realized P&L, unrealized P&L, win rate, and profit factor.
-- **Active Open Positions Table:** Live prices, dynamic trailing unrealized returns, stop loss, and target levels.
-- **Historical Completed Trades:** Filterable by stock symbol and trade outcome (Winners/Losers).
-- **Interactive Equity Curve & Drawdown Chart:** Interactive Plotly charts showing equity trajectory.
-- **Constituent Scanner Filter:** Review all 50 scanned stocks, RSI levels, breakout levels, and exact reasons for pass/fail.
-- **Market Data Integrity Monitor:** View historical data coverage and date range health for all symbols.
-- **System Audit Logs:** Transparent audit trail of all execution events.
 
 ---
 
-## 7. Windows 10 Task Scheduler Automation (Hands-Off)
+## 6. Windows 10 Task Scheduler Automation
 
-To run the paper trading bot automatically every weekday at 16:15 IST without needing to keep a terminal open:
+To schedule ATLAS V2 to run automatically every weekday at 16:15 IST (after NSE market close):
 
 1. Open **Windows PowerShell as Administrator**.
-2. Run the automated task registration command:
+2. Run:
    ```powershell
    schtasks /create /tn "AtlasV2_DailyPaperTrading" /tr "python c:\Users\user\Desktop\Atlas\main.py --mode paper" /sc weekly /d MON,TUE,WED,THU,FRI /st 16:15 /f
    ```
-3. To verify the task was created:
+3. To verify:
    ```powershell
    schtasks /query /tn "AtlasV2_DailyPaperTrading"
-   ```
-4. To delete the scheduled task later if desired:
-   ```powershell
-   schtasks /delete /tn "AtlasV2_DailyPaperTrading" /f
    ```
 
 ---
 
-## 8. Running the Unit Test Suite
+## 7. Running the Test Suite
 
-The test suite thoroughly verifies zero lookahead bias, indicator mathematics, position sizing, gap-down execution, and simultaneous trigger resolution:
+Run the full pytest suite:
 
 ```powershell
 pytest -v
 ```
 
-All 22 unit tests pass:
-- `test_indicators.py`: Validates EMA, RSI, ATR, and ensures previous 20-day high excludes the current candle's high.
-- `test_strategy.py`: Validates market trend filter, RSI limits, breakout criteria, and volume surge.
-- `test_paper_trader.py`: Validates fractional position sizing, cash constraints, gap-down open exits, and simultaneous touch resolution.
-- `test_backtester.py`: Validates metric formulas, win rates, and profit factors.
+All 32 unit tests validate:
+- Zero look-ahead bias in indicator math.
+- Google Sheets schema initialization across all 9 tabs.
+- Batch write and read-back verification.
+- Idempotent execution tracking and recovery.
+- Position sizing and capital constraints.
+- Gap-down, gap-up, and simultaneous touch resolution.
+- Telegram HTML escaping, token masking, retries, and duplicate suppression.
 
 ---
 
-## 9. Updating Nifty 50 Index Constituents
-
-The National Stock Exchange of India (NSE) reviews and rebalances Nifty 50 constituents semi-annually (March and September).
-
-When a constituent changes:
-1. Open `config/nifty50_stocks.py`.
-2. Update the `NIFTY_50_STOCKS` dictionary:
-   ```python
-   # Example: Adding a new constituent
-   "NEWSTOCK.NS": {"symbol": "NEWSTOCK", "name": "Company Name Ltd.", "sector": "Sector Name"}
-   ```
-3. Run data collection to backfill historical data for the new stock:
-   ```powershell
-   python main.py --mode collect --period 3y
-   ```
-
----
-
-## 10. Database Backup & Disaster Recovery
-
-The SQLite database (`database/atlas_v2.db`) is the authoritative source of truth. It is crash-safe and stores all transactions using SQLite Write-Ahead Logging (`WAL` mode).
-
-### Backing Up the Database:
-To back up the database:
-```powershell
-Copy-Item database/atlas_v2.db database/atlas_v2_backup.db
-```
-
-### Portfolio Recovery:
-If your computer restarts or crashes during a run, simply start the bot again. The engine automatically recalculates cash balances and active positions directly from SQLite:
-```powershell
-python main.py --mode status
-```
-
----
-
-## 11. Troubleshooting & FAQ
+## 8. Troubleshooting & FAQ
 
 | Issue | Cause | Solution |
 | :--- | :--- | :--- |
-| `TATAMOTORS.NS: Quote not found (404)` | Yahoo Finance corporate action or temporary symbol delisting | Expected behavior. ATLAS V2 logs the warning and continues downloading remaining stocks without crashing. |
-| `Google Sheets Sync Skipped` | `ENABLE_GOOGLE_SHEETS_SYNC=False` or missing credentials | Set `ENABLE_GOOGLE_SHEETS_SYNC=True` and provide `GOOGLE_SERVICE_ACCOUNT_FILE` in `.env`. |
-| `Zero quantity calculated` | Stop loss is too wide for ₹10,000 capital and 0.5% risk (₹50) | This is normal and protects your capital. The bot will wait for setups where the risk per share fits your capital. |
-| `Market filter bearish` | Nifty 50 index is below its 50 EMA | The bot preserves 100% of capital in cash during downtrends. |
+| `Telegram test failed: Bot Token or Chat ID is missing` | `.env` has blank `TELEGRAM_BOT_TOKEN` | Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`. |
+| `Telegram returned HTTP 403 Forbidden` | User hasn't clicked "Start" in the bot | Open your bot in Telegram and click **Start** so it can message you. |
+| `Google Sheets credentials warning` | Missing `config/credentials.json` | Download service account JSON key from Google Cloud Console and set path in `.env`. |
+| `Execution already completed today` | Idempotency guard active | The bot has already safely run for today's session. To test again, specify `--date YYYY-MM-DD`. |
+| `SQLite files in directory?` | SQLite completely removed | No SQLite database is used. Google Sheets is the single persistent store. |

@@ -1,5 +1,5 @@
 """
-ATLAS V2 - Historical Backtester Module
+ATLAS V2 - Historical Backtester Module (Google Sheets Architecture)
 Simulates historical execution over multi-year periods with strict zero-leakage rules:
 - Signal on Day T close -> Entry on Day T+1 Open
 - Exact position sizing and portfolio constraints as live paper engine
@@ -17,7 +17,8 @@ import pandas as pd
 from config.settings import CONFIG, TradingConfig
 from config.nifty50_stocks import get_nifty50_tickers, INDEX_TICKER, get_stock_info
 from modules.indicators import TechnicalIndicators
-from modules.database import DatabaseManager
+from modules.google_sheets import GoogleSheetsStorage
+from modules.data_collector import MarketDataCollector
 
 logger = logging.getLogger("ATLAS.BACKTEST")
 
@@ -25,9 +26,10 @@ logger = logging.getLogger("ATLAS.BACKTEST")
 class HistoricalBacktester:
     """Rigorous historical event-driven backtesting engine."""
 
-    def __init__(self, config: Optional[TradingConfig] = None, db_manager: Optional[DatabaseManager] = None):
+    def __init__(self, config: Optional[TradingConfig] = None, storage: Optional[GoogleSheetsStorage] = None):
         self.config = config or CONFIG
-        self.db = db_manager or DatabaseManager()
+        self.storage = storage or GoogleSheetsStorage()
+        self.collector = MarketDataCollector(self.storage)
 
     def run_simulation(
         self,
@@ -36,13 +38,20 @@ class HistoricalBacktester:
         train_test_split_ratio: float = 0.7
     ) -> Dict[str, Any]:
         """
-        Runs comprehensive multi-year simulation across all stored Nifty 50 stocks.
+        Runs comprehensive multi-year simulation across all Nifty 50 stocks.
         Splits timeline into In-Sample (Train) and Out-of-Sample (Test).
         """
         logger.info("Initializing historical backtest simulation (%s to %s)...", start_date or "beginning", end_date or "end")
 
         # 1. Load benchmark Nifty 50 index data
-        nifty_df = self.db.get_market_data(INDEX_TICKER, start_date=start_date, end_date=end_date)
+        nifty_df = self.storage.get_market_data(INDEX_TICKER, start_date=start_date, end_date=end_date)
+        if nifty_df.empty or len(nifty_df) < self.config.ema_slow:
+            # Download directly if not already cached
+            logger.info("Index data not cached, downloading directly for backtest...")
+            nifty_df = self.collector.download_ticker_data(INDEX_TICKER, period="3y", start_date=start_date, end_date=end_date)
+            if not nifty_df.empty:
+                self.storage.save_market_data(nifty_df, INDEX_TICKER)
+
         if nifty_df.empty or len(nifty_df) < self.config.ema_slow:
             raise ValueError(f"Insufficient index data for {INDEX_TICKER}. Please run data collection first.")
 
@@ -57,7 +66,6 @@ class HistoricalBacktester:
         )
 
         all_dates = nifty_df.index.strftime("%Y-%m-%d").tolist()
-        # Warmup period for EMA 200
         trading_dates = all_dates[self.config.ema_slow:]
         if len(trading_dates) < 50:
             raise ValueError(f"Insufficient trading sessions after warmup: {len(trading_dates)}")
@@ -65,7 +73,12 @@ class HistoricalBacktester:
         # 2. Preload and precompute indicators for all stocks
         stock_data: Dict[str, pd.DataFrame] = {}
         for ticker in get_nifty50_tickers():
-            df = self.db.get_market_data(ticker, start_date=start_date, end_date=end_date)
+            df = self.storage.get_market_data(ticker, start_date=start_date, end_date=end_date)
+            if df.empty or len(df) < self.config.ema_slow:
+                df = self.collector.download_ticker_data(ticker, period="3y", start_date=start_date, end_date=end_date)
+                if not df.empty:
+                    self.storage.save_market_data(df, ticker)
+
             if not df.empty and len(df) >= self.config.ema_slow:
                 stock_data[ticker] = TechnicalIndicators.add_all_indicators(
                     df,
@@ -79,14 +92,11 @@ class HistoricalBacktester:
 
         logger.info("Loaded indicator history for %d stocks across %d trading sessions.", len(stock_data), len(trading_dates))
 
-        # 3. Simulate day-by-day
         capital = self.config.starting_capital
         available_cash = capital
         open_positions: List[Dict[str, Any]] = []
         all_trades: List[Dict[str, Any]] = []
         equity_history: List[Dict[str, Any]] = []
-
-        # Track pending signals from Day T to execute on Day T+1 Open
         pending_buy_orders: List[Dict[str, Any]] = []
 
         for day_idx, current_date in enumerate(trading_dates):
@@ -114,16 +124,11 @@ class HistoricalBacktester:
                     if raw_open <= 0:
                         continue
 
-                    # Apply entry slippage
                     entry_price = round(raw_open * (1.0 + self.config.slippage_pct), 2)
                     atr_val = order.get("atr", entry_price * 0.02)
                     stop_loss = round(entry_price - (self.config.stop_loss_atr_mult * atr_val), 2)
                     target = round(entry_price + (self.config.risk_reward_ratio * (entry_price - stop_loss)), 2)
 
-                    # Position sizing
-                    current_equity = capital + sum(
-                        (p["entry_price"] - p["stop_loss"]) * p["quantity"] for p in open_positions
-                    )  # conservative equity base
                     risk_per_share = entry_price - stop_loss
                     if risk_per_share <= 0:
                         continue
@@ -183,27 +188,21 @@ class HistoricalBacktester:
                 exit_price: Optional[float] = None
                 exit_reason: Optional[str] = None
 
-                # Gap down below stop loss
                 if open_p <= stop_loss:
                     exit_price = round(open_p * (1.0 - self.config.slippage_pct), 2)
                     exit_reason = "GAP_DOWN_STOP_LOSS"
-                # Gap up above target
                 elif open_p >= target:
                     exit_price = round(open_p * (1.0 - self.config.slippage_pct), 2)
                     exit_reason = "GAP_UP_TARGET"
-                # Simultaneous touch -> conservative SL first
                 elif low_p <= stop_loss and high_p >= target:
                     exit_price = round(stop_loss * (1.0 - self.config.slippage_pct), 2)
                     exit_reason = "SIMULTANEOUS_TOUCH_STOP_LOSS"
-                # Intraday low hit stop loss
                 elif low_p <= stop_loss:
                     exit_price = round(stop_loss * (1.0 - self.config.slippage_pct), 2)
                     exit_reason = "STOP_LOSS_HIT"
-                # Intraday high hit target
                 elif high_p >= target:
                     exit_price = round(target * (1.0 - self.config.slippage_pct), 2)
                     exit_reason = "TARGET_HIT"
-                # Max holding days reached
                 elif holding_days >= self.config.max_holding_days:
                     exit_price = round(close_p * (1.0 - self.config.slippage_pct), 2)
                     exit_reason = "MAX_HOLDING_DAYS"
@@ -298,22 +297,19 @@ class HistoricalBacktester:
                         })
 
                 daily_candidates.sort(key=lambda x: x["score"], reverse=True)
-                # Store top candidates for next session
                 pending_buy_orders = daily_candidates[:self.config.max_open_positions]
 
-        # 4. Generate Performance Analytics
+        # 4. Analytics
         trades_df = pd.DataFrame(all_trades)
         equity_df = pd.DataFrame(equity_history)
         if not equity_df.empty:
             equity_df["Date"] = pd.to_datetime(equity_df["date"])
             equity_df.set_index("Date", inplace=True)
 
-        # Benchmark calculation
         start_nifty = float(nifty_df.loc[trading_dates[0]]["Close"])
         end_nifty = float(nifty_df.loc[trading_dates[-1]]["Close"])
         benchmark_return_pct = round(((end_nifty - start_nifty) / start_nifty) * 100.0, 2)
 
-        # Train / Test chronological split metrics
         split_idx = int(len(trading_dates) * train_test_split_ratio)
         split_date = trading_dates[split_idx]
 
@@ -373,7 +369,6 @@ class HistoricalBacktester:
         avg_loss = round(np.mean(losses), 2) if losses else 0.0
         avg_holding = round(np.mean([t["holding_days"] for t in trades]), 1) if trades else 0.0
 
-        # Drawdown from equity series
         max_drawdown_pct = 0.0
         exposure_pct = 0.0
         if not equity_df.empty and "total_equity" in equity_df.columns:

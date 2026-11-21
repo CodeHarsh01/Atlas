@@ -1,22 +1,24 @@
 """
-ATLAS V2 - Main CLI Entry Point
+ATLAS V2 - Main CLI Entry Point (Google Sheets Only Architecture)
 Automated Nifty 50 Swing Paper Trading System.
-Supports modular execution: collect, scan, backtest, paper, sync, report, status, and schedule.
+Supports modular execution:
+collect, scan, backtest, paper, sync, report, status, schedule, and test-telegram.
 """
 
 import sys
 import argparse
 import logging
 from datetime import datetime
+
 from config.settings import CONFIG
-from modules.database import DatabaseManager
+from modules.google_sheets import GoogleSheetsStorage
 from modules.data_collector import MarketDataCollector
 from modules.strategy import TrendBreakoutStrategy
 from modules.paper_trader import PaperTradingEngine
 from modules.backtester import HistoricalBacktester
-from modules.google_sheets import GoogleSheetsSync
 from modules.reporting import PerformanceReporter
 from modules.scheduler import AtlasScheduler
+from modules.telegram_notifier import TelegramNotifier
 
 
 def setup_logging():
@@ -32,8 +34,8 @@ def setup_logging():
     )
 
 
-def handle_collect(args, db):
-    collector = MarketDataCollector(db)
+def handle_collect(args, storage, notifier):
+    collector = MarketDataCollector(storage)
     print(f"\n[*] Collecting market data (Period: {args.period})...")
     res = collector.collect_all_data(period=args.period)
     print("\n[+] Data Collection Completed:")
@@ -43,12 +45,16 @@ def handle_collect(args, db):
     print(f"    - Duration: {res['duration_seconds']}s")
     if res['failed_tickers']:
         print(f"    - Failed Tickers: {res['failed_tickers']}")
+        for f in res['failed_tickers']:
+            notifier.notify_data_warning(f, "Failed to download daily data")
 
 
-def handle_scan(args, db):
-    strategy = TrendBreakoutStrategy(db_manager=db)
+def handle_scan(args, storage, notifier):
+    strategy = TrendBreakoutStrategy(storage=storage)
     target_date = args.date or None
     print(f"\n[*] Scanning Nifty 50 constituents for signals (Date: {target_date or 'latest available'})...")
+    notifier.notify_scan_started(target_date or datetime.now().strftime("%Y-%m-%d"))
+
     results = strategy.scan_universe(date=target_date)
     buy_signals = [s for s in results if s["signal"] == "BUY"]
 
@@ -58,12 +64,16 @@ def handle_scan(args, db):
         print("\n    Eligible Opportunities (Ranked):")
         for s in buy_signals:
             print(f"    * {s['symbol']} ({s['company']}): Close=₹{s['close']:.2f}, RSI={s['rsi']:.1f}, 20D High=₹{s['breakout_level']:.2f}, Score={s['ranking_score']:.2f}")
+        notifier.notify_buy_signals(buy_signals)
     else:
         print("    - No stocks meet all conditions. Zero trades forced; capital safely parked in cash.")
+        notifier.notify_no_trade_day(target_date or datetime.now().strftime("%Y-%m-%d"), "Conditions not met")
+
+    notifier.notify_scan_completed(target_date or datetime.now().strftime("%Y-%m-%d"), len(results), len(buy_signals))
 
 
-def handle_backtest(args, db):
-    backtester = HistoricalBacktester(db_manager=db)
+def handle_backtest(args, storage, notifier):
+    backtester = HistoricalBacktester(storage=storage)
     print(f"\n[*] Running Historical Backtest (Dates: {args.start_date or 'auto'} to {args.end_date or 'auto'})...")
     report = backtester.run_simulation(start_date=args.start_date, end_date=args.end_date)
     om = report["overall_metrics"]
@@ -89,58 +99,77 @@ def handle_backtest(args, db):
     print(f" Out-of-Sample(Test): {osm['total_trades']} trades | Return: {osm['total_return_pct']:+.2f}% | Win Rate: {osm['win_rate']:.1f}% | PF: {osm['profit_factor']:.2f}")
     print("=" * 76)
 
+    # Deliver Telegram backtest summary
+    notifier.notify_backtest_summary(report)
 
-def handle_paper(args, db):
-    scheduler = AtlasScheduler(db)
-    print(f"\n[*] Executing Paper Trading Cycle (Date: {args.date or 'today'})...")
+
+def handle_paper(args, storage, notifier):
+    scheduler = AtlasScheduler(storage=storage, notifier=notifier)
+    print(f"\n[*] Executing Daily Paper Trading Cycle (Date: {args.date or 'today'})...")
     res = scheduler.run_daily_pipeline(target_date=args.date)
     print(f"\n[+] Paper Trading Cycle Complete: Status = {res.get('status')}")
 
 
-def handle_sync(args, db):
-    gsheets = GoogleSheetsSync(db_manager=db)
-    print("\n[*] Synchronizing local records with Google Sheets...")
-    res = gsheets.sync_all()
-    print(f"\n[+] Sync Result: {res}")
+def handle_sync(args, storage, notifier):
+    print("\n[*] Synchronizing local records and settings with Google Sheets...")
+    storage.sync_dashboard_tab()
+    storage._sync_settings_sheet()
+    print("[+] Successfully synchronized Dashboard and Settings worksheets in Google Sheets.")
 
 
-def handle_report(args, db):
-    reporter = PerformanceReporter(db)
+def handle_report(args, storage, notifier):
+    reporter = PerformanceReporter(storage)
     report_text = reporter.generate_daily_summary()
     print("\n" + report_text + "\n")
 
 
-def handle_status(args, db):
-    reporter = PerformanceReporter(db)
-    collector = MarketDataCollector(db)
+def handle_status(args, storage, notifier):
+    reporter = PerformanceReporter(storage)
+    collector = MarketDataCollector(storage)
     report_text = reporter.generate_daily_summary()
     print("\n" + report_text)
 
     coverage = collector.get_data_coverage_stats()
     healthy = (coverage["Status"] == "HEALTHY").sum()
-    print(f"\n[*] Local Market Data Coverage: {healthy}/{len(coverage)} stocks healthy.")
-    latest_date = db.get_latest_market_date()
-    print(f"[*] Last Market Data Date in DB: {latest_date or 'No data'}")
-    print(f"[*] Authoritative SQLite DB: {CONFIG.db_path}\n")
+    print(f"\n[*] Market Data Coverage: {healthy}/{len(coverage)} stocks healthy.")
+    latest_date = storage.get_latest_market_date()
+    print(f"[*] Last Market Data Date: {latest_date or 'No data'}")
+    print(f"[*] Persistent Database: Google Sheets ('{CONFIG.google_sheet_name}')")
+    print(f"[*] Telegram Alerts: {'ENABLED' if notifier.enabled else 'DISABLED / UNCONFIGURED'}\n")
 
 
-def handle_schedule(args, db):
-    scheduler = AtlasScheduler(db)
+def handle_schedule(args, storage, notifier):
+    scheduler = AtlasScheduler(storage=storage, notifier=notifier)
     print("\n[*] Starting ATLAS V2 automated scheduler...")
     scheduler.start_scheduler()
 
 
+def handle_test_telegram(args, storage, notifier):
+    print("\n[*] Testing Telegram Notification Delivery...")
+    if not notifier.is_configured:
+        print("[-] Telegram is not configured in .env.")
+        print("    Please set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.")
+        return
+
+    ok, msg = notifier.send_test_message()
+    if ok:
+        print(f"[+] SUCCESS: {msg}")
+    else:
+        print(f"[-] FAILED: {msg}")
+
+
 def main():
     setup_logging()
-    db = DatabaseManager()
+    storage = GoogleSheetsStorage()
+    notifier = TelegramNotifier()
 
     parser = argparse.ArgumentParser(
-        description="ATLAS V2 - Automated Nifty 50 Swing Paper Trading System",
+        description="ATLAS V2 - Automated Nifty 50 Swing Paper Trading System (Google Sheets Only)",
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
         "--mode",
-        choices=["collect", "scan", "backtest", "paper", "sync", "report", "status", "schedule"],
+        choices=["collect", "scan", "backtest", "paper", "sync", "report", "status", "schedule", "test-telegram"],
         required=True,
         help="System execution mode"
     )
@@ -159,12 +188,13 @@ def main():
         "sync": handle_sync,
         "report": handle_report,
         "status": handle_status,
-        "schedule": handle_schedule
+        "schedule": handle_schedule,
+        "test-telegram": handle_test_telegram
     }
 
     handler = mode_map.get(args.mode)
     if handler:
-        handler(args, db)
+        handler(args, storage, notifier)
     else:
         parser.print_help()
 

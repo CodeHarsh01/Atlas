@@ -1,7 +1,8 @@
 """
-ATLAS V2 - Trend + Breakout Trading Strategy Module
+ATLAS V2 - Trend + Breakout Trading Strategy Module (Google Sheets Architecture)
 Scans Nifty 50 stocks for high-probability swing setups based on trend filters,
 volume expansion, momentum range, and multi-week price breakout.
+Persists generated signals to Google Sheets 'Daily Signals' worksheet.
 """
 
 import logging
@@ -11,7 +12,7 @@ import pandas as pd
 from config.settings import CONFIG, TradingConfig
 from config.nifty50_stocks import get_nifty50_tickers, INDEX_TICKER, get_stock_info
 from modules.indicators import TechnicalIndicators
-from modules.database import DatabaseManager
+from modules.google_sheets import GoogleSheetsStorage
 
 logger = logging.getLogger("ATLAS.STRATEGY")
 
@@ -24,25 +25,20 @@ class TrendBreakoutStrategy:
     3. EMA 50 > EMA 200 (Golden / Uptrend confirmation)
     4. RSI (14) between 50 and 70 (Healthy momentum, not overbought)
     5. Close > Previous 20-day Highest High (excluding today)
-    6. Volume > 1.5 * 20-day Average Volume (Breakout institutional participation)
+    6. Volume > 1.5 * 20-day Average Volume (Breakout volume expansion)
     """
 
-    def __init__(self, config: Optional[TradingConfig] = None, db_manager: Optional[DatabaseManager] = None):
+    def __init__(self, config: Optional[TradingConfig] = None, storage: Optional[GoogleSheetsStorage] = None):
         self.config = config or CONFIG
-        self.db = db_manager or DatabaseManager()
+        self.storage = storage or GoogleSheetsStorage()
 
     def check_market_filter(self, date: Optional[str] = None) -> Tuple[bool, Dict[str, Any]]:
-        """
-        Evaluates whether the broader market (Nifty 50 Index) is in an uptrend (Close > EMA 50).
-        Returns:
-            Tuple: (is_market_bullish, details_dict)
-        """
-        nifty_df = self.db.get_market_data(INDEX_TICKER)
+        """Evaluates whether the broader market (Nifty 50 Index) is in an uptrend."""
+        nifty_df = self.storage.get_market_data(INDEX_TICKER)
         if nifty_df.empty or len(nifty_df) < self.config.ema_fast:
             logger.warning("Insufficient Nifty 50 index data for market filter.")
             return False, {"reason": "Insufficient index data", "index_close": 0.0, "index_ema50": 0.0}
 
-        # Calculate EMA 50 for index
         nifty_df = TechnicalIndicators.add_all_indicators(
             nifty_df,
             ema_fast=self.config.ema_fast,
@@ -53,10 +49,10 @@ class TrendBreakoutStrategy:
             breakout_window=self.config.breakout_period
         )
 
-        if date:
-            if date not in nifty_df.index.strftime("%Y-%m-%d"):
-                # If exact date not present, take the closest preceding date
-                sub = nifty_df[nifty_df.index.strftime("%Y-%m-%d") <= date]
+        if date and date != "N/A":
+            date_indices = nifty_df.index.strftime("%Y-%m-%d")
+            if date not in date_indices:
+                sub = nifty_df[date_indices <= date]
                 if sub.empty:
                     return False, {"reason": "No index data on or before specified date"}
                 latest = sub.iloc[-1]
@@ -88,10 +84,7 @@ class TrendBreakoutStrategy:
         market_bullish: bool,
         target_date: Optional[str] = None
     ) -> Dict[str, Any]:
-        """
-        Evaluates strategy conditions for a single stock on a target date (default latest candle).
-        Returns a structured signal dictionary with indicator snapshots and reasons.
-        """
+        """Evaluates strategy conditions for a single stock on target date."""
         stock_info = get_stock_info(symbol)
         company_name = stock_info["name"] if stock_info else symbol
 
@@ -107,8 +100,7 @@ class TrendBreakoutStrategy:
                 "ranking_score": 0.0
             }
 
-        # Select target row
-        if target_date:
+        if target_date and target_date != "N/A":
             target_str = str(target_date)[:10]
             date_indices = df.index.strftime("%Y-%m-%d")
             if target_str not in date_indices:
@@ -144,7 +136,6 @@ class TrendBreakoutStrategy:
         avg_volume = float(row[f"VOL_SMA_{self.config.volume_ma_period}"])
         prev_high = float(row[f"PREV_HIGH_{self.config.breakout_period}"])
 
-        # Validate non-null indicators
         if pd.isna(ema50) or pd.isna(ema200) or pd.isna(rsi) or pd.isna(atr) or pd.isna(avg_volume) or pd.isna(prev_high):
             return {
                 "date": signal_date,
@@ -160,11 +151,10 @@ class TrendBreakoutStrategy:
                 "breakout_level": round(prev_high, 2) if pd.notna(prev_high) else None,
                 "market_filter": market_bullish,
                 "signal": "NO TRADE",
-                "signal_reason": "Indicators still warming up (NaN detected)",
+                "signal_reason": "Indicators warming up (NaN detected)",
                 "ranking_score": 0.0
             }
 
-        # Check conditions
         cond_market = market_bullish
         cond_close_ema50 = close > ema50
         cond_ema_trend = ema50 > ema200
@@ -187,10 +177,6 @@ class TrendBreakoutStrategy:
             vol_ratio = round(volume / avg_volume, 2) if avg_volume > 0 else 0
             failures.append(f"Volume ({vol_ratio}x avg) <= {self.config.volume_breakout_mult}x requirement")
 
-        # Ranking score computation for sorting candidates
-        # 1. Volume score (capped at 5.0x) -> 40%
-        # 2. Breakout strength (close % above 20d high) -> 30%
-        # 3. Trend strength (close % above EMA 50) -> 30%
         rel_vol = (volume / avg_volume) if avg_volume > 0 else 1.0
         breakout_pct = ((close - prev_high) / prev_high) if prev_high > 0 else 0.0
         trend_pct = ((close - ema50) / ema50) if ema50 > 0 else 0.0
@@ -225,11 +211,8 @@ class TrendBreakoutStrategy:
         }
 
     def scan_universe(self, date: Optional[str] = None) -> List[Dict[str, Any]]:
-        """
-        Scans all Nifty 50 constituent stocks for buy signals on a given date.
-        Persists results to SQLite and returns sorted list (highest ranking score first).
-        """
-        eval_date = date or self.db.get_latest_market_date() or "N/A"
+        """Scans all Nifty 50 stocks for buy signals and saves to Google Sheets."""
+        eval_date = date or self.storage.get_latest_market_date() or "N/A"
         market_bullish, market_details = self.check_market_filter(date=eval_date)
         tickers = get_nifty50_tickers()
         results: List[Dict[str, Any]] = []
@@ -237,7 +220,7 @@ class TrendBreakoutStrategy:
         logger.info("Scanning %d stocks for date %s (Market Bullish: %s)...", len(tickers), eval_date, market_bullish)
 
         for ticker in tickers:
-            df = self.db.get_market_data(ticker)
+            df = self.storage.get_market_data(ticker)
             if not df.empty and len(df) >= self.config.ema_slow:
                 df_with_ind = TechnicalIndicators.add_all_indicators(
                     df,
@@ -263,10 +246,9 @@ class TrendBreakoutStrategy:
                 }
             results.append(sig)
 
-        # Save to database
-        self.db.save_signals(results)
+        # Batch save to Google Sheets
+        self.storage.save_signals(results)
 
-        # Sort BUY signals by ranking score descending
         buy_signals = [s for s in results if s["signal"] == "BUY"]
         buy_signals.sort(key=lambda x: x["ranking_score"], reverse=True)
 

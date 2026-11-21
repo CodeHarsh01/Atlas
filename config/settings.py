@@ -1,6 +1,7 @@
 """
-ATLAS V2 - Configuration Settings Module
-Handles loading environment variables and centralizing trading system parameters.
+ATLAS V2 - Configuration Settings Module (Google Sheets Only Architecture)
+Centralizes trading parameters, Google Sheets connection parameters, and Telegram notifications.
+SQLite is completely removed. Google Sheets is the single persistent source of truth.
 """
 
 import os
@@ -19,7 +20,7 @@ load_dotenv(BASE_DIR / ".env")
 class TradingConfig:
     # Virtual Capital & Portfolio Management
     starting_capital: float = float(os.getenv("STARTING_CAPITAL", "10000.0"))
-    risk_per_trade_pct: float = float(os.getenv("RISK_PER_TRADE_PCT", "0.005"))  # 0.5% default
+    risk_per_trade_pct: float = float(os.getenv("RISK_PER_TRADE_PCT", "0.005"))  # 0.5% default risk
     max_open_positions: int = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
     max_holding_days: int = int(os.getenv("MAX_HOLDING_DAYS", "15"))
     max_portfolio_risk_pct: float = float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.02"))  # 2.0%
@@ -42,22 +43,25 @@ class TradingConfig:
 
     # Execution & Cost Simulation
     slippage_pct: float = float(os.getenv("SLIPPAGE_PCT", "0.0005"))  # 0.05%
-    transaction_cost_pct: float = float(os.getenv("TRANSACTION_COST_PCT", "0.0015"))  # 0.15% estimated delivery charges
+    transaction_cost_pct: float = float(os.getenv("TRANSACTION_COST_PCT", "0.0015"))  # 0.15% delivery charges
 
-    # Google Sheets Integration
+    # Google Sheets Integration (SOLE PERSISTENT DATABASE)
     google_service_account_file: str = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "")
     google_service_account_json: str = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
     google_sheet_name: str = os.getenv("GOOGLE_SHEET_NAME", "ATLAS V2 - Trading Database")
-    enable_google_sheets_sync: bool = os.getenv("ENABLE_GOOGLE_SHEETS_SYNC", "False").lower() in ("true", "1", "yes")
+    enable_google_sheets_sync: bool = os.getenv("ENABLE_GOOGLE_SHEETS_SYNC", "True").lower() in ("true", "1", "yes")
+
+    # Telegram Notification Settings
+    telegram_bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "")
+    telegram_enabled: bool = os.getenv("TELEGRAM_ENABLED", "True").lower() in ("true", "1", "yes")
 
     # Timezone & Scheduling
     timezone: str = os.getenv("TIMEZONE", "Asia/Kolkata")
 
-    # File and Directory Paths
+    # File and Directory Paths (No SQLite database path)
     base_dir: Path = BASE_DIR
     data_dir: Path = BASE_DIR / os.getenv("DATA_DIR", "data")
-    database_dir: Path = BASE_DIR / "database"
-    db_path: Path = BASE_DIR / os.getenv("DB_PATH", "database/atlas_v2.db")
     log_dir: Path = BASE_DIR / os.getenv("LOG_DIR", "logs")
     log_file: Path = BASE_DIR / os.getenv("LOG_DIR", "logs") / "atlas_v2.log"
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
@@ -66,7 +70,6 @@ class TradingConfig:
 # Global configuration instance
 CONFIG = TradingConfig()
 
-# Ensure directories exist
+# Ensure required runtime folders exist
 CONFIG.data_dir.mkdir(parents=True, exist_ok=True)
-CONFIG.database_dir.mkdir(parents=True, exist_ok=True)
 CONFIG.log_dir.mkdir(parents=True, exist_ok=True)

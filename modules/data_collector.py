@@ -1,20 +1,20 @@
 """
-ATLAS V2 - Market Data Collector & Validation Module
+ATLAS V2 - Market Data Collector & Validation Module (Google Sheets Architecture)
 Downloads daily historical OHLCV data for Nifty 50 constituent stocks and index via yfinance.
 Performs thorough validation (OHLC sanity, missing data, zero volume, date duplicates).
-Stores validated data directly in SQLite.
+Uses Google Sheets storage engine as the single persistence layer.
 """
 
-import logging
 import time
-from datetime import datetime, timedelta
+import logging
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 import pandas as pd
 import yfinance as yf
 
 from config.settings import CONFIG
 from config.nifty50_stocks import get_nifty50_tickers, INDEX_TICKER, get_stock_info
-from modules.database import DatabaseManager
+from modules.google_sheets import GoogleSheetsStorage
 
 logger = logging.getLogger("ATLAS.DATA")
 
@@ -37,8 +37,6 @@ class MarketDataValidator:
            - Prices > 0
         4. Detects invalid / negative volumes.
         5. Checks for NaN or infinite values.
-        Returns:
-            Tuple of (cleaned_valid_df, list_of_warning_messages)
         """
         warnings: List[str] = []
         if df is None or df.empty:
@@ -49,7 +47,6 @@ class MarketDataValidator:
             if col not in df.columns:
                 return pd.DataFrame(), [f"{symbol}: Missing required column '{col}'."]
 
-        # Ensure datetime index
         if not isinstance(df.index, pd.DatetimeIndex):
             if "Date" in df.columns:
                 df["Date"] = pd.to_datetime(df["Date"])
@@ -60,16 +57,13 @@ class MarketDataValidator:
                 except Exception as e:
                     return pd.DataFrame(), [f"{symbol}: Failed to parse dates - {str(e)}"]
 
-        # Drop duplicate index dates
         if df.index.duplicated().any():
             dup_count = df.index.duplicated().sum()
             warnings.append(f"{symbol}: Dropped {dup_count} duplicate date rows.")
             df = df[~df.index.duplicated(keep="last")]
 
-        # Sort chronologically
         df = df.sort_index()
 
-        # Check for NaNs in OHLCV
         nan_mask = df[required_cols].isna().any(axis=1)
         if nan_mask.any():
             nan_count = nan_mask.sum()
@@ -79,7 +73,6 @@ class MarketDataValidator:
         if df.empty:
             return pd.DataFrame(), [f"{symbol}: All rows contained NaNs or were empty."]
 
-        # Enforce positive prices
         price_cols = ["Open", "High", "Low", "Close"]
         valid_prices = (df[price_cols] > 0).all(axis=1)
         if not valid_prices.all():
@@ -87,27 +80,24 @@ class MarketDataValidator:
             warnings.append(f"{symbol}: Dropped {invalid_count} rows with non-positive prices.")
             df = df[valid_prices]
 
-        # Enforce OHLC logical relationships
         valid_ohlc = (
             (df["High"] >= df["Low"]) &
-            (df["High"] >= df["Open"] * 0.999) &  # Allow small floating point tolerance
+            (df["High"] >= df["Open"] * 0.999) &
             (df["High"] >= df["Close"] * 0.999) &
             (df["Low"] <= df["Open"] * 1.001) &
             (df["Low"] <= df["Close"] * 1.001)
         )
         if not valid_ohlc.all():
             violation_count = (~valid_ohlc).sum()
-            warnings.append(f"{symbol}: Dropped {violation_count} rows violating OHLC price constraints.")
+            warnings.append(f"{symbol}: Dropped {violation_count} rows violating OHLC constraints.")
             df = df[valid_ohlc]
 
-        # Check volume non-negative (stocks can have 0 volume on rare market holidays, but flagged)
         valid_vol = df["Volume"] >= 0
         if not valid_vol.all():
             vol_violation_count = (~valid_vol).sum()
             warnings.append(f"{symbol}: Dropped {vol_violation_count} rows with negative volume.")
             df = df[valid_vol]
 
-        # Standardize Adjusted Close if missing
         if "Adj Close" not in df.columns:
             df["Adj Close"] = df["Close"]
 
@@ -115,10 +105,10 @@ class MarketDataValidator:
 
 
 class MarketDataCollector:
-    """Manages downloading, caching, and persistence of daily Nifty 50 and benchmark data."""
+    """Manages downloading and validation of daily Nifty 50 market data."""
 
-    def __init__(self, db_manager: Optional[DatabaseManager] = None):
-        self.db = db_manager or DatabaseManager()
+    def __init__(self, storage: Optional[GoogleSheetsStorage] = None):
+        self.storage = storage or GoogleSheetsStorage()
         self.validator = MarketDataValidator()
 
     def download_ticker_data(
@@ -129,13 +119,10 @@ class MarketDataCollector:
         end_date: Optional[str] = None,
         retries: int = 3
     ) -> pd.DataFrame:
-        """
-        Download historical daily data for a single ticker with retry logic.
-        """
+        """Download historical daily data for a single ticker with retry logic."""
         for attempt in range(1, retries + 1):
             try:
                 logger.info("Fetching data for %s (attempt %d/%d)...", ticker, attempt, retries)
-                # yfinance download
                 if start_date and end_date:
                     raw_df = yf.download(
                         ticker,
@@ -155,11 +142,9 @@ class MarketDataCollector:
                     )
 
                 if raw_df is None or raw_df.empty:
-                    logger.warning("Empty response for %s on attempt %d", ticker, attempt)
                     time.sleep(1.0)
                     continue
 
-                # Handle MultiIndex columns if returned by newer yfinance
                 if isinstance(raw_df.columns, pd.MultiIndex):
                     raw_df.columns = raw_df.columns.get_level_values(0)
 
@@ -175,15 +160,11 @@ class MarketDataCollector:
                 time.sleep(1.5)
 
         logger.error("Failed to fetch valid data for %s after %d retries.", ticker, retries)
-        self.db.log_event("DATA_COLLECTOR", "DOWNLOAD_FAIL", "FAILED", f"Failed to download valid data for {ticker}")
+        self.storage.log_event("DATA_COLLECTOR", "DOWNLOAD_FAIL", "FAILED", f"Failed to download valid data for {ticker}")
         return pd.DataFrame()
 
     def collect_all_data(self, period: str = "3y", batch_size: int = 10) -> Dict[str, Any]:
-        """
-        Downloads and saves historical market data for all Nifty 50 constituents and ^NSEI.
-        Uses batch downloading for speed and resilience, falling back to individual download on errors.
-        Returns execution summary dictionary.
-        """
+        """Downloads and saves market data for all Nifty 50 constituents and ^NSEI."""
         tickers = [INDEX_TICKER] + get_nifty50_tickers()
         total_tickers = len(tickers)
         success_count = 0
@@ -192,14 +173,12 @@ class MarketDataCollector:
 
         start_time = datetime.now()
         logger.info("Starting batch market data collection for %d symbols (Period: %s)...", total_tickers, period)
-        self.db.log_event("DATA_COLLECTOR", "COLLECTION_START", "IN_PROGRESS", f"Starting collection for {total_tickers} symbols (Period: {period})")
+        self.storage.log_event("DATA_COLLECTOR", "COLLECTION_START", "IN_PROGRESS", f"Starting collection for {total_tickers} symbols (Period: {period})")
 
-        # Process in batches
         for i in range(0, total_tickers, batch_size):
             batch = tickers[i:i + batch_size]
             logger.info("Downloading batch %d-%d of %d: %s", i + 1, min(i + batch_size, total_tickers), total_tickers, batch)
             try:
-                # Batch download via yfinance
                 batch_data = yf.download(
                     tickers=batch,
                     period=period,
@@ -213,14 +192,11 @@ class MarketDataCollector:
                     try:
                         ticker_df = pd.DataFrame()
                         if isinstance(batch_data.columns, pd.MultiIndex):
-                            # Multi-ticker response grouped by ticker
                             if ticker in batch_data.columns.levels[0]:
                                 ticker_df = batch_data[ticker].dropna(how="all").copy()
                         else:
-                            # Single ticker edge case
                             ticker_df = batch_data.dropna(how="all").copy()
 
-                        # If empty or missing, retry individually
                         if ticker_df.empty:
                             logger.info("Retrying %s individually...", ticker)
                             ticker_df = self.download_ticker_data(ticker, period=period)
@@ -230,30 +206,27 @@ class MarketDataCollector:
                             logger.warning(w)
 
                         if not valid_df.empty:
-                            saved = self.db.save_market_data(valid_df, ticker)
+                            saved = self.storage.save_market_data(valid_df, ticker)
                             rows_saved += saved
                             success_count += 1
-                            logger.info("Saved %d records for %s", saved, ticker)
                         else:
                             failed_tickers.append(ticker)
-                            logger.warning("No valid data for %s", ticker)
                     except Exception as te:
-                        logger.error("Error processing %s from batch: %s", ticker, str(te))
+                        logger.error("Error processing %s: %s", ticker, str(te))
                         failed_tickers.append(ticker)
 
             except Exception as be:
-                logger.error("Batch download failed for %s: %s. Falling back to individual downloads.", batch, str(be))
+                logger.error("Batch download failed for %s: %s", batch, str(be))
                 for ticker in batch:
                     df = self.download_ticker_data(ticker, period=period)
                     if not df.empty:
-                        saved = self.db.save_market_data(df, ticker)
+                        saved = self.storage.save_market_data(df, ticker)
                         rows_saved += saved
                         success_count += 1
                     else:
                         failed_tickers.append(ticker)
 
-            # Politeness interval between batches
-            time.sleep(0.5)
+            time.sleep(0.4)
 
         duration = (datetime.now() - start_time).total_seconds()
         status = "SUCCESS" if len(failed_tickers) == 0 else ("PARTIAL" if success_count > 0 else "FAILED")
@@ -269,38 +242,33 @@ class MarketDataCollector:
             "last_update": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         }
 
-        self.db.log_event(
+        self.storage.log_event(
             "DATA_COLLECTOR",
             "COLLECTION_COMPLETE",
             status,
-            f"Saved {rows_saved} rows across {success_count}/{total_tickers} symbols in {round(duration, 1)}s. Failed: {failed_tickers}"
+            f"Saved {rows_saved} records across {success_count}/{total_tickers} symbols in {round(duration, 1)}s. Failed: {failed_tickers}"
         )
-        logger.info("Market data collection completed: %s", summary)
         return summary
 
     def get_data_coverage_stats(self) -> pd.DataFrame:
-        """Returns statistics on local data coverage for all Nifty 50 stocks."""
+        """Returns statistics on local session data coverage for all Nifty 50 stocks."""
         tickers = [INDEX_TICKER] + get_nifty50_tickers()
         stats = []
 
-        with self.db.get_connection() as conn:
-            cursor = conn.cursor()
-            for ticker in tickers:
-                cursor.execute(
-                    "SELECT COUNT(*), MIN(date), MAX(date) FROM market_data WHERE symbol = ? AND is_valid = 1",
-                    (ticker,)
-                )
-                row = cursor.fetchone()
-                count, min_date, max_date = row[0], row[1], row[2]
-                info = get_stock_info(ticker)
-                name = info["name"] if info else ("Nifty 50 Index" if ticker == INDEX_TICKER else ticker)
-                stats.append({
-                    "Ticker": ticker,
-                    "Name": name,
-                    "Total Candles": count,
-                    "Start Date": min_date or "N/A",
-                    "End Date": max_date or "N/A",
-                    "Status": "HEALTHY" if count > 200 else ("INSUFFICIENT" if count > 0 else "MISSING")
-                })
+        for ticker in tickers:
+            df = self.storage.get_market_data(ticker)
+            count = len(df)
+            min_date = df.index[0].strftime("%Y-%m-%d") if count > 0 else "N/A"
+            max_date = df.index[-1].strftime("%Y-%m-%d") if count > 0 else "N/A"
+            info = get_stock_info(ticker)
+            name = info["name"] if info else ("Nifty 50 Index" if ticker == INDEX_TICKER else ticker)
+            stats.append({
+                "Ticker": ticker,
+                "Name": name,
+                "Total Candles": count,
+                "Start Date": min_date,
+                "End Date": max_date,
+                "Status": "HEALTHY" if count > 200 else ("INSUFFICIENT" if count > 0 else "MISSING")
+            })
 
         return pd.DataFrame(stats)

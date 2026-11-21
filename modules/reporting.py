@@ -1,7 +1,7 @@
 """
-ATLAS V2 - Daily Reporting Module
-Generates clean terminal and markdown reports of bot status, virtual portfolio,
-open positions, recent trade history, and daily scanner signals.
+ATLAS V2 - Daily Reporting Module (Google Sheets Architecture)
+Generates clean terminal and text reports of bot status, virtual portfolio,
+open positions, recent trade history, and daily scanner signals directly from Google Sheets.
 """
 
 from typing import Dict, Any, Optional
@@ -9,26 +9,25 @@ import pandas as pd
 from tabulate import tabulate
 
 from config.settings import CONFIG
-from modules.database import DatabaseManager
+from modules.google_sheets import GoogleSheetsStorage
 
 
 class PerformanceReporter:
-    """Generates structured daily summary reports."""
+    """Generates structured daily summary reports from Google Sheets records."""
 
-    def __init__(self, db_manager: Optional[DatabaseManager] = None):
-        self.db = db_manager or DatabaseManager()
+    def __init__(self, storage: Optional[GoogleSheetsStorage] = None):
+        self.storage = storage or GoogleSheetsStorage()
 
     def generate_daily_summary(self) -> str:
         """Constructs an auditable text report of current paper trading status."""
-        state = self.db.get_portfolio_state()
+        state = self.storage.get_portfolio_state()
         open_pos = state["open_positions"]
-        completed = self.db.get_completed_trades()
+        completed = self.storage.get_completed_trades()
 
-        # Compute unrealized P&L
         unrealized = 0.0
         pos_rows = []
         for p in open_pos:
-            df = self.db.get_market_data(p["symbol"])
+            df = self.storage.get_market_data(p["symbol"])
             curr_p = float(df.iloc[-1]["Close"]) if not df.empty else p["entry_price"]
             unreal = round((curr_p - p["entry_price"]) * p["quantity"], 2)
             unrealized += unreal
@@ -53,7 +52,8 @@ class PerformanceReporter:
             "               ATLAS V2 - NIFTY 50 SWING PAPER TRADING BOT               ",
             "=" * 78,
             f" Report Generated : {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            f" Trading Mode     : PAPER TRADING ONLY (Zero Real Money)",
+            f" Database Engine  : Google Sheets (Sole Source of Truth • No SQLite)",
+            f" Trading Mode     : STRICT PAPER TRADING ONLY (Zero Real Money)",
             "-" * 78,
             " [PORTFOLIO METRICS]",
             f" Starting Capital : ₹{state['starting_capital']:,.2f}",
@@ -66,7 +66,6 @@ class PerformanceReporter:
             "-" * 78,
         ]
 
-        # Open Positions Section
         lines.append(" [ACTIVE OPEN POSITIONS]")
         if pos_rows:
             headers = ["Trade ID", "Symbol", "Entry Date", "Entry Price", "Qty", "Current", "Stop Loss", "Target", "Unrealized", "Days"]
@@ -76,19 +75,18 @@ class PerformanceReporter:
 
         lines.append("-" * 78)
 
-        # Recent Signals Section
-        latest_signals = self.db.get_latest_signals()
+        latest_signals = self.storage.get_latest_signals()
         lines.append(" [LATEST SCANNER SIGNALS]")
-        if not latest_signals.empty:
-            buy_sigs = latest_signals[latest_signals["signal"] == "BUY"]
+        if not latest_signals.empty and "Signal" in latest_signals.columns:
+            buy_sigs = latest_signals[latest_signals["Signal"] == "BUY"]
             if not buy_sigs.empty:
                 sig_rows = [
-                    [r["date"], r["symbol"], f"₹{r['close']:.2f}", f"₹{r['breakout_level']:.2f}", f"{r['rsi']:.1f}", f"{r['ranking_score']:.1f}", r["signal_reason"]]
+                    [r["Date"], r["Symbol"], f"₹{float(r['Close']):.2f}", f"₹{float(r['Breakout Level']):.2f}", f"{float(r['RSI']):.1f}", f"{float(r['Ranking Score']):.1f}", r["Signal Reason"]]
                     for _, r in buy_sigs.iterrows()
                 ]
                 lines.append(tabulate(sig_rows, headers=["Date", "Symbol", "Close", "20D High", "RSI", "Score", "Reason"], tablefmt="simple"))
             else:
-                lines.append(" No BUY signals generated (Conditions not met; cash preserved).")
+                lines.append(" No BUY signals generated (Conditions not met; capital preserved).")
         else:
             lines.append(" No scan records available.")
 
