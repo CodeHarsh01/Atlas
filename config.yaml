@@ -37,7 +37,7 @@ gap_rules:
   skip_if_open_below_sl: true   # skip if morning open <= initial SL
 
 paper:
-  start_capital: 100000
+  start_capital: 20000
   risk_per_trade_pct: 1.0       # qty = floor(risk_amount / R), min 1
   compounding: true             # true = size from realized current_equity; false = start_capital
   max_position_pct: 20.0        # max single position value as % of equity
