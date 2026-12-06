@@ -1,0 +1,11 @@
+.env
+*.db
+*.sqlite
+data/
+secrets/
+*service_account*.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/

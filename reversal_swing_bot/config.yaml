@@ -1,0 +1,56 @@
+# Reversal Swing Paper Trading Bot Configuration (LONG ONLY, DAILY Swing)
+# All values are editable. No real orders are ever placed.
+
+symbols_file: "symbols.txt"     # default Nifty 100 .NS tickers
+timeframe: "1d"
+history_bars: 300               # enough warmup for EMA100
+
+timezone: "Asia/Kolkata"        # NSE, Mon-Fri, skip NSE holidays
+evening_scan_time: "16:00"      # after market close: manage open trades + queue signals
+morning_entry_time: "09:20"     # next morning at open: enter queued signals
+
+market:
+  name: "NSE"
+  session_start: "09:15"
+  session_end: "15:30"
+  trading_days: [0, 1, 2, 3, 4] # Mon-Fri
+
+strategy:
+  fast_ema: 20
+  slow_ema: 50
+  atr_length: 14
+  support_lookback: 5
+  min_pct_above_fast_ema: 60
+  require_bullish_candle: true
+  support_candle_can_trigger: false
+  sl_buffer_atr_mult: 1.8
+  target_rr: 1.2
+  trail_distance_mult: 1.0      # x original risk points
+  require_50_above_100: false   # OFF: do not implement or apply
+  require_100_rising: false     # OFF: do not implement or apply
+  slope_check_bars: 20          # unused while the rising filter is OFF
+  use_adx: false                # OFF: do not implement or apply
+
+gap_rules:
+  max_gap_up_pct: 3.0           # skip queued entry if morning open > signal close by > 3.0%
+  max_gap_down_pct: 2.0         # skip queued entry if morning open < signal close by > 2.0%
+  skip_if_open_below_sl: true   # skip if morning open <= initial SL
+
+paper:
+  start_capital: 100000
+  risk_per_trade_pct: 1.0       # qty = floor(risk_amount / R), min 1
+  compounding: true             # true = size from realized current_equity; false = start_capital
+  max_position_pct: 20.0        # max single position value as % of equity
+  max_open_trades: 5
+  one_trade_per_symbol: true
+
+notifications:
+  notify_trail_updates: false
+  daily_summary_time: "16:15"
+
+storage:
+  db_path: "data/paper_trades.db"
+
+scheduler:
+  max_data_retries: 3
+  retry_backoff_seconds: 2.0
