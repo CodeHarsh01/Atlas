@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import replace
 
 import pandas as pd
@@ -12,7 +13,7 @@ from bot.config import (
     load_config,
 )
 from bot.paper_engine import create_paper_trade
-from bot.storage import HistoryCache
+from bot.storage import HistoryCache, Storage
 
 
 def _write_minimal_config(tmp_path, strategy: str = "") -> None:
@@ -114,6 +115,48 @@ def test_storage_insert_is_idempotent(storage, real_config):
     assert storage.has_entry_on("AAA.NS", "2026-12-09")
     assert storage.has_open_symbol("AAA.NS")
     assert storage.get_trade_for("AAA.NS", "2026-12-09").id == trade.id
+
+
+def test_legacy_database_is_backed_up_and_recreated(tmp_path, real_config):
+    db_path = tmp_path / "bot.db"
+    legacy = sqlite3.connect(db_path)
+    try:
+        legacy.execute(
+            "CREATE TABLE trades ("
+            "id TEXT PRIMARY KEY, symbol TEXT, timeframe TEXT, status TEXT, "
+            "entry_time TEXT)"
+        )
+        legacy.execute(
+            "INSERT INTO trades (id, symbol, timeframe, status, entry_time) "
+            "VALUES ('old-1', 'AAA.NS', '1d', 'OPEN', '2026-01-01')"
+        )
+        legacy.commit()
+    finally:
+        legacy.close()
+
+    store = Storage(db_path)
+    try:
+        assert store.legacy_backup_path is not None
+        assert store.legacy_backup_path.exists()
+        backup = sqlite3.connect(store.legacy_backup_path)
+        try:
+            assert backup.execute("SELECT id FROM trades").fetchone()[0] == "old-1"
+        finally:
+            backup.close()
+
+        trade = _new_trade(real_config)
+        assert store.insert_trade(trade) is True
+        assert len(store.get_trades()) == 1
+    finally:
+        store.close()
+
+    # Reopening the new database must not create another backup.
+    reopened = Storage(db_path)
+    try:
+        assert reopened.legacy_backup_path is None
+        assert len(reopened.get_trades()) == 1
+    finally:
+        reopened.close()
 
 
 def test_storage_signal_upsert_and_final_status(storage):

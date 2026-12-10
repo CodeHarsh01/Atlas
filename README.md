@@ -314,8 +314,12 @@ A daily heartbeat alerts you if no scheduled job ran by close + 60 min.
 
 ### SQLite
 
-Tables include `trades`, `signals`, `scans`, and `job_runs`. SQLite is written
-before any Telegram or Sheets call, so a notification failure never loses a trade.
+Tables: `trades`, `signals`, and `runs`. SQLite is written before any Telegram
+or Sheets call, so a notification failure never loses a trade.
+
+If `DB_PATH` already contains a database from an older incompatible version, the
+bot renames it to `<name>.legacy-<timestamp>.db` and creates a fresh database.
+The old file is preserved, and a warning is written to the logs.
 
 Each trade stores the audit snapshot: EMA20/50/100, ATR, signal close, quote time
 and quote staleness.

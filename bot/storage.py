@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
@@ -77,6 +77,16 @@ RUN_COLUMNS = (
     "trades_entered",
     "errors",
 )
+
+_CORE_TRADE_COLUMNS = frozenset(TRADE_COLUMNS) - {
+    "ema20",
+    "ema50",
+    "ema100",
+    "atr",
+    "signal_close",
+    "quote_time",
+    "quote_staleness_seconds",
+}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -155,14 +165,84 @@ class Storage:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
+        self.legacy_backup_path: Optional[Path] = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=30)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(_SCHEMA)
+        if self._has_incompatible_schema():
+            self.legacy_backup_path = self._backup_legacy_database()
+            LOGGER.warning(
+                "Existing database %s has an incompatible schema. Moved it to %s "
+                "and started a fresh database; the old file is preserved.",
+                self.db_path,
+                self.legacy_backup_path,
+            )
+        self._conn = self._connect()
+        try:
+            self._conn.executescript(_SCHEMA)
+        except sqlite3.OperationalError:
+            # Safety net for an unexpected legacy table that preflight missed.
+            self._conn.close()
+            self.legacy_backup_path = self._backup_legacy_database()
+            LOGGER.exception(
+                "Database schema could not be created. Moved %s to %s and retrying "
+                "with a fresh database.",
+                self.db_path,
+                self.legacy_backup_path,
+            )
+            self._conn = self._connect()
+            self._conn.executescript(_SCHEMA)
         self._conn.commit()
         self._migrate_trade_columns()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _has_incompatible_schema(self) -> bool:
+        """Return True when an existing ``trades`` table lacks core columns.
+
+        A previous bot version stored a different schema in the same default
+        path (``/data/bot.db``). The old file is preserved instead of deleted.
+        """
+        if not self.db_path.exists() or self.db_path.stat().st_size == 0:
+            return False
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=30)
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trades'"
+            ).fetchone()
+            if table is None:
+                return False
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(trades)")}
+            return bool(_CORE_TRADE_COLUMNS - columns)
+        except sqlite3.DatabaseError:
+            return True
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _backup_legacy_database(self) -> Path:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        candidate = self.db_path.with_name(
+            f"{self.db_path.stem}.legacy-{stamp}{self.db_path.suffix}"
+        )
+        backup = candidate
+        counter = 1
+        while backup.exists():
+            backup = candidate.with_name(f"{candidate.stem}-{counter}{candidate.suffix}")
+            counter += 1
+        self.db_path.replace(backup)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(self.db_path) + suffix)
+            if sidecar.exists():
+                try:
+                    sidecar.replace(Path(str(backup) + suffix))
+                except OSError:
+                    LOGGER.warning("Could not move SQLite sidecar %s", sidecar)
+        return backup
 
     def _migrate_trade_columns(self) -> None:
         existing = {
