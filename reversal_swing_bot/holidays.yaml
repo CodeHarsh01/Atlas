@@ -1,0 +1,21 @@
+# NSE holiday calendar. EDIT THIS FILE for your data source / year.
+#
+# Format:
+#   YYYY-MM-DD:                 # full-day holiday
+#   YYYY-MM-DD: "HH:MM"         # special session with an early close
+#
+# Weekends are always treated as non-trading days and do not need entries here.
+# A date may also be written as {early_close: "HH:MM"}.
+#
+# The dates below are examples only. Verify them against the official NSE
+# holiday list before relying on them for live scheduling.
+
+holidays:
+  2026-01-26:
+  2026-03-04: "13:00"   # example early-close session, verify
+  2026-04-03:
+  2026-05-01:
+  2026-08-15:
+  2026-10-02:
+  2026-11-09: "13:00"   # example early-close session, verify
+  2026-12-25:
