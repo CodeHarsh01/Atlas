@@ -1,178 +1,312 @@
-"""Telegram Bot API notifier with retries and error rate-limiting."""
+"""Telegram notifications.
+
+Failures are swallowed (after three bounded retries) so a notification outage
+can never stop trading jobs. Secrets are never logged.
+"""
 
 from __future__ import annotations
 
 import logging
+import os
 import time
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import requests
 
-from bot.config import BotConfig, SecretsConfig
-from bot.paper_engine import PaperTrade, TradeStats
-from bot.strategy import QueuedSignal
+from .paper_engine import PaperTrade, TradeStats
 
-logger = logging.getLogger(__name__)
+
+LOGGER = logging.getLogger(__name__)
 
 
 class TelegramNotifier:
-    """Sends plain, readable notifications via Telegram Bot API."""
+    """Small requests-based Telegram sender with retries and error rate limiting."""
 
     def __init__(
         self,
-        secrets: SecretsConfig,
+        token: Optional[str],
+        chat_id: Optional[str],
+        *,
+        timeout_seconds: float = 10.0,
         max_retries: int = 3,
-        error_cooldown_seconds: float = 900.0,
+        retry_backoff_seconds: float = 1.0,
+        session: Any = None,
+        sleep_func: Callable[[float], None] = time.sleep,
+        error_rate_limit_seconds: float = 300.0,
     ) -> None:
-        self.enabled = secrets.telegram_enabled
-        self._bot_token = secrets.telegram_bot_token
-        self._chat_id = secrets.telegram_chat_id
-        self._max_retries = max_retries
-        self._error_cooldown_seconds = error_cooldown_seconds
-        self._last_error_sent: dict[str, float] = {}
+        self._token = (token or "").strip()
+        self._chat_id = str(chat_id or "").strip()
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max(1, int(max_retries))
+        self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self._session = session or requests
+        self._sleep = sleep_func
+        self.error_rate_limit_seconds = max(0.0, error_rate_limit_seconds)
+        self._last_error_at: dict[str, float] = {}
+        self._clock = time.monotonic
 
-        if not self.enabled:
-            logger.info("Telegram notifications disabled (bot token or chat id not set).")
+    @classmethod
+    def from_env(cls) -> "TelegramNotifier":
+        return cls(
+            os.environ.get("TELEGRAM_BOT_TOKEN"),
+            os.environ.get("TELEGRAM_CHAT_ID"),
+        )
 
-    def send_message(self, text: str) -> bool:
-        """Send a plain text message to the configured Telegram chat with 3x retry."""
-        if not self.enabled:
+    @property
+    def enabled(self) -> bool:
+        return bool(self._token and self._chat_id)
+
+    def send(self, text: str) -> bool:
+        """Send a message, retrying at most ``max_retries`` times."""
+        if not self.enabled or not str(text).strip():
             return False
-
-        url = f"https://api.telegram.org/bot{self._bot_token}/sendMessage"
-        payload = {"chat_id": self._chat_id, "text": text}
-
-        for attempt in range(self._max_retries):
+        url = f"https://api.telegram.org/bot{self._token}/sendMessage"
+        payload = {
+            "chat_id": self._chat_id,
+            "text": str(text)[:4096],
+            "disable_web_page_preview": True,
+        }
+        for attempt in range(1, self.max_retries + 1):
             try:
-                resp = requests.post(url, json=payload, timeout=10)
-                if resp.status_code == 200:
-                    return True
-                logger.warning(
-                    "Telegram API returned status %d (attempt %d/%d)",
-                    resp.status_code,
-                    attempt + 1,
-                    self._max_retries,
+                response = self._session.post(
+                    url, json=payload, timeout=self.timeout_seconds
                 )
-            except Exception as exc:
-                logger.warning(
-                    "Telegram send failed (attempt %d/%d): %s",
-                    attempt + 1,
-                    self._max_retries,
-                    type(exc).__name__,
-                )
-            if attempt + 1 < self._max_retries:
-                time.sleep(1.5 * (attempt + 1))
-
-        logger.error("Failed to send Telegram message after %d attempts.", self._max_retries)
+                if hasattr(response, "raise_for_status"):
+                    response.raise_for_status()
+                return True
+            except Exception as exc:  # noqa: BLE001 - notifications must never crash
+                if attempt < self.max_retries:
+                    LOGGER.warning(
+                        "Telegram send failed (attempt %s/%s): %s",
+                        attempt,
+                        self.max_retries,
+                        type(exc).__name__,
+                    )
+                    self._sleep(self.retry_backoff_seconds * attempt)
+                else:
+                    LOGGER.error(
+                        "Telegram send failed permanently after %s attempts: %s",
+                        self.max_retries,
+                        type(exc).__name__,
+                    )
         return False
 
-    def notify_started(self, cfg: BotConfig) -> None:
-        msg = (
-            "REVERSAL SWING BOT STARTED (PAPER MODE)\n"
-            f"Symbols: {len(cfg.symbols)} tickers ({cfg.timeframe})\n"
-            f"Evening Scan: {cfg.evening_scan_time} | Morning Entry: {cfg.morning_entry_time} ({cfg.timezone})\n"
-            f"Capital: {cfg.paper.start_capital:,.0f} | Risk/Trade: {cfg.paper.risk_per_trade_pct}%\n"
-            f"Max Open Trades: {cfg.paper.max_open_trades} | SL: {cfg.strategy.sl_buffer_atr_mult}x ATR | RR: {cfg.strategy.target_rr}"
+    def send_error(self, text: str) -> bool:
+        """Send an error alert, suppressing identical alerts for a short window."""
+        key = str(text).splitlines()[0][:120]
+        now = self._clock()
+        previous = self._last_error_at.get(key)
+        if (
+            previous is not None
+            and self.error_rate_limit_seconds > 0
+            and now - previous < self.error_rate_limit_seconds
+        ):
+            LOGGER.warning("Suppressed duplicate error alert: %s", key)
+            return False
+        self._last_error_at[key] = now
+        return self.send(f"ERROR ALERT\n{text}")
+
+
+# --------------------------------------------------------------------- messages
+def format_scan_report(
+    *,
+    day: str,
+    status: str,
+    symbols_scanned: int,
+    stale_count: int,
+    signals_found: int,
+    entered: int,
+    skipped: list[tuple[str, str]],
+    duration_seconds: float,
+    stale_pct: float,
+    avg_staleness: Optional[float],
+    max_staleness: Optional[float],
+    note: Optional[str] = None,
+) -> str:
+    lines = [
+        "SCAN REPORT",
+        f"Date: {day}",
+        f"Status: {status}",
+        f"Symbols scanned: {symbols_scanned}",
+        f"Stale symbols: {stale_count} ({stale_pct:.1f}%)",
+        f"Signals: {signals_found}",
+        f"Entered trades: {entered}",
+        f"Skipped: {len(skipped)}",
+        f"Quote staleness avg/max: {_fmt_duration(avg_staleness)} / {_fmt_duration(max_staleness)}",
+        f"Duration: {duration_seconds:.1f}s",
+    ]
+    if skipped:
+        lines.append("Skip reasons:")
+        for symbol, reason in skipped[:15]:
+            lines.append(f"  {symbol}: {reason}")
+        if len(skipped) > 15:
+            lines.append(f"  ... and {len(skipped) - 15} more")
+    if note:
+        lines.append(note)
+    return "\n".join(lines)
+
+
+def format_cache_report(
+    *,
+    day: str,
+    status: str,
+    total: int,
+    saved: int,
+    failures: list[str],
+    duration_seconds: float,
+) -> str:
+    lines = [
+        "CACHE REPORT",
+        f"Date: {day}",
+        f"Status: {status}",
+        f"Symbols requested: {total}",
+        f"Cached: {saved}",
+        f"Failures: {len(failures)}",
+        f"Duration: {duration_seconds:.1f}s",
+    ]
+    if failures:
+        shown = failures[:20]
+        lines.append("Failed: " + ", ".join(shown))
+        if len(failures) > len(shown):
+            lines.append(f"... and {len(failures) - len(shown)} more")
+    return "\n".join(lines)
+
+
+def format_new_trade(trade: PaperTrade, price_age_seconds: Optional[float]) -> str:
+    return "\n".join(
+        [
+            "NEW PAPER TRADE",
+            f"Symbol: {trade.symbol}",
+            f"Entry: {trade.entry_price:.2f}",
+            f"SL: {trade.initial_sl:.2f}",
+            f"Target: {trade.target:.2f}",
+            f"Risk points: {trade.risk_points:.2f}",
+            f"Trail distance: {trade.trail_distance:.2f}",
+            f"Qty: {trade.qty}",
+            f"Risk amount: {trade.risk_amount:.2f}",
+            f"Equity: {trade.equity_before:.2f}",
+            f"Price age: {_fmt_duration(price_age_seconds)}",
+        ]
+    )
+
+
+def format_target_hit(trade: PaperTrade, new_sl: float) -> str:
+    return "\n".join(
+        [
+            "TARGET HIT",
+            f"Symbol: {trade.symbol}",
+            f"Target: {trade.target:.2f}",
+            f"New SL: {new_sl:.2f}",
+            f"Trail distance: {trade.trail_distance:.2f} points",
+        ]
+    )
+
+
+def format_trail_update(trade: PaperTrade, old_sl: float, new_sl: float) -> str:
+    return "\n".join(
+        [
+            "TRAIL UPDATE",
+            f"Symbol: {trade.symbol}",
+            f"SL: {old_sl:.2f} -> {new_sl:.2f}",
+        ]
+    )
+
+
+def format_trade_closed(
+    trade: PaperTrade,
+    *,
+    win_rate: float,
+    total_points: float,
+    equity: float,
+) -> str:
+    return "\n".join(
+        [
+            "TRADE CLOSED",
+            f"Symbol: {trade.symbol}",
+            f"Reason: {trade.exit_reason}",
+            f"Entry: {trade.entry_price:.2f}",
+            f"Exit: {float(trade.exit_price or 0):.2f}",
+            f"PnL points: {float(trade.pnl_points or 0):.2f}",
+            f"PnL R: {float(trade.pnl_r or 0):.2f}",
+            f"PnL amount: {float(trade.pnl_amount or 0):.2f}",
+            f"Equity: {equity:.2f}",
+            f"Running win rate: {win_rate:.1f}%",
+            f"Total points: {total_points:.2f}",
+        ]
+    )
+
+
+def format_close_report(
+    *,
+    day: str,
+    status: str,
+    closed: list[PaperTrade],
+    targets_hit: list[PaperTrade],
+    open_trades: list[PaperTrade],
+    flips: list[PaperTrade],
+    confirmed: int,
+    today_points: float,
+    equity: float,
+    errors: list[str],
+) -> str:
+    lines = [
+        "CLOSE REPORT",
+        f"Date: {day}",
+        f"Status: {status}",
+        f"Trades closed today: {len(closed)}",
+        f"Targets hit today: {len(targets_hit)}",
+        f"Signals confirmed: {confirmed}",
+        f"Signals flipped: {len(flips)}",
+        f"Today's points: {today_points:.2f}",
+        f"Equity: {equity:.2f}",
+        f"Open trades: {len(open_trades)}",
+    ]
+    for trade in closed:
+        lines.append(
+            f"  CLOSED {trade.symbol}: {trade.exit_reason} "
+            f"@ {float(trade.exit_price or 0):.2f}, "
+            f"{float(trade.pnl_points or 0):.2f} pts / "
+            f"{float(trade.pnl_amount or 0):.2f}"
         )
-        self.send_message(msg)
-
-    def notify_stopped(self, reason: str = "Shutdown requested") -> None:
-        self.send_message(f"REVERSAL SWING BOT STOPPED\nReason: {reason}")
-
-    def notify_signal_queued(self, signal: QueuedSignal) -> None:
-        msg = (
-            "SIGNAL QUEUED (FOR NEXT OPEN)\n"
-            f"Symbol: {signal.symbol} ({signal.timeframe})\n"
-            f"Signal Date: {signal.signal_time}\n"
-            f"Signal Close: {signal.signal_close:.2f}\n"
-            f"Planned Initial SL: {signal.initial_sl:.2f}"
+    for trade in targets_hit:
+        lines.append(f"  TARGET {trade.symbol} @ {trade.target:.2f}")
+    for trade in open_trades:
+        lines.append(
+            f"  OPEN {trade.symbol}: qty {trade.qty}, SL {trade.current_sl:.2f}, "
+            f"target {trade.target:.2f}"
         )
-        self.send_message(msg)
+    for trade in flips:
+        lines.append(f"  FLIPPED {trade.symbol}")
+    if errors:
+        lines.append("Errors: " + "; ".join(errors[:10]))
+    return "\n".join(lines)
 
-    def notify_signal_skipped(self, signal: QueuedSignal, reason: str) -> None:
-        msg = (
-            "QUEUED SIGNAL SKIPPED\n"
-            f"Symbol: {signal.symbol} ({signal.timeframe})\n"
-            f"Signal Close: {signal.signal_close:.2f}\n"
-            f"Reason: {reason}"
-        )
-        self.send_message(msg)
 
-    def notify_new_trade(
-        self,
-        trade: PaperTrade,
-        current_equity: float,
-        start_capital: float,
-    ) -> None:
-        eq_chg_pct = ((current_equity - start_capital) / start_capital) * 100.0
-        msg = (
-            "NEW PAPER TRADE\n"
-            f"ID: {trade.id}\n"
-            f"Symbol: {trade.symbol} ({trade.timeframe})\n"
-            f"Entry: {trade.entry_price:.2f}\n"
-            f"Initial SL: {trade.initial_sl:.2f}\n"
-            f"Target: {trade.target:.2f}\n"
-            f"Risk Points: {trade.risk_points:.2f} | Risk Amount: {trade.risk_amount:,.2f}\n"
-            f"Qty: {trade.qty}\n"
-            f"Current Equity: {current_equity:,.2f} ({eq_chg_pct:+.2f}%)\n"
-            f"Time: {trade.entry_time}"
-        )
-        self.send_message(msg)
+def format_bot_started(job: str, day: str) -> str:
+    return f"Bot started: {job} ({day})"
 
-    def notify_target_hit(self, trade: PaperTrade, trail_distance_mult: float) -> None:
-        trail_dist = trade.risk_points * trail_distance_mult
-        msg = (
-            "TARGET HIT (TRAILING ACTIVE)\n"
-            f"Symbol: {trade.symbol}\n"
-            f"Target Price: {trade.target:.2f}\n"
-            f"New Trailing SL: {trade.current_sl:.2f}\n"
-            f"Trail Distance: {trail_dist:.2f} pts"
-        )
-        self.send_message(msg)
 
-    def notify_trail_update(self, trade: PaperTrade, old_sl: float) -> None:
-        msg = (
-            "TRAILING SL UPDATED\n"
-            f"Symbol: {trade.symbol}\n"
-            f"SL: {old_sl:.2f} -> {trade.current_sl:.2f}"
-        )
-        self.send_message(msg)
+def summary_metrics(stats: TradeStats) -> dict[str, Any]:
+    """Convenience mapping used by Sheets Summary and logs."""
+    return {
+        "total_trades": stats.total_trades,
+        "wins": stats.wins,
+        "losses": stats.losses,
+        "win_rate_pct": stats.win_rate,
+        "total_points": stats.total_points,
+        "avg_points": stats.avg_points,
+        "avg_r": stats.avg_r,
+        "target_hits": stats.target_hits,
+        "best_trade": stats.best_trade,
+        "worst_trade": stats.worst_trade,
+        "current_equity": stats.final_equity,
+        "peak_equity": stats.peak_equity,
+        "max_drawdown_pct": stats.max_drawdown_pct,
+        "return_pct": stats.return_pct,
+    }
 
-    def notify_trade_closed(self, trade: PaperTrade, stats: TradeStats) -> None:
-        msg = (
-            "PAPER TRADE CLOSED\n"
-            f"Symbol: {trade.symbol}\n"
-            f"Reason: {trade.exit_reason}\n"
-            f"Entry: {trade.entry_price:.2f} | Exit: {trade.exit_price:.2f}\n"
-            f"Risk Amount: {trade.risk_amount:,.2f}\n"
-            f"PnL: {trade.pnl_points:+.2f} pts ({trade.pnl_r:+.2f} R) | {trade.pnl_amount:+,.2f}\n"
-            f"Current Equity: {stats.current_equity:,.2f} ({stats.total_return_pct:+.2f}%)\n"
-            f"Running Win Rate: {stats.win_rate:.1f}% ({stats.wins}W/{stats.losses}L) | Total: {stats.total_pnl_points:+.2f} pts"
-        )
-        self.send_message(msg)
 
-    def notify_error(self, error_key: str, message: str) -> None:
-        now = time.monotonic()
-        last = self._last_error_sent.get(error_key)
-        if last is not None and (now - last) < self._error_cooldown_seconds:
-            return
-        self._last_error_sent[error_key] = now
-        self.send_message(f"BOT ERROR [{error_key}]\n{message}")
-
-    def notify_daily_summary(
-        self,
-        date_str: str,
-        closed_today: list[PaperTrade],
-        open_count: int,
-        queued_count: int,
-    ) -> None:
-        wins = sum(1 for t in closed_today if (t.pnl_points or 0.0) > 0)
-        losses = sum(1 for t in closed_today if (t.pnl_points or 0.0) <= 0)
-        pts = sum(float(t.pnl_points or 0.0) for t in closed_today)
-        msg = (
-            f"DAILY SUMMARY ({date_str})\n"
-            f"Closed Today: {len(closed_today)} | Wins: {wins} | Losses: {losses}\n"
-            f"Points Today: {pts:+.2f}\n"
-            f"Open Trades: {open_count} | Queued for Next Open: {queued_count}"
-        )
-        self.send_message(msg)
+def _fmt_duration(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "n/a"
+    return f"{float(seconds):.1f}s"

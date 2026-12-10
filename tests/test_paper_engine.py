@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from reversal_swing_bot.bot.paper_engine import (
+from bot.paper_engine import (
     PaperTrade,
     apply_candle,
     calculate_position_size,

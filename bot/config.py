@@ -1,349 +1,325 @@
-"""Configuration loader and validator for Reversal Swing Daily Paper Trading Bot."""
+"""Configuration loading and validation.
+
+The YAML file intentionally contains only user-editable strategy, paper and
+schedule settings. Runtime paths (database, cache, logs) are derived from the
+location of ``config.yaml`` so the project can be moved without editing paths.
+"""
 
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import time as dt_time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable
 
 import pytz
 import yaml
-from dotenv import load_dotenv
-
-VALID_TIMEFRAMES = {"1d", "1wk", "15m", "1h"}
 
 
 class ConfigError(ValueError):
-    """Raised when configuration or environment settings are invalid."""
-
-
-@dataclass(frozen=True)
-class MarketConfig:
-    """Market session and timezone configuration."""
-
-    name: str = "NSE"
-    timezone: str = "Asia/Kolkata"
-    session_start: str = "09:15"
-    session_end: str = "15:30"
-    trading_days: tuple[int, ...] = (0, 1, 2, 3, 4)
+    """Raised when config.yaml is missing, malformed, or unsupported."""
 
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    """Exact Reversal Swing strategy parameters."""
+    """Exact Reversal Swing strategy parameters (LONG only, daily)."""
 
     fast_ema: int = 20
     slow_ema: int = 50
-    trend_ema: int = 100
+    trend_ema: int = 50
     atr_length: int = 14
     support_lookback: int = 5
     min_pct_above_fast_ema: float = 60.0
     require_bullish_candle: bool = True
     support_candle_can_trigger: bool = False
-    sl_buffer_atr_mult: float = 1.8
-    target_rr: float = 1.2
-    trail_distance_mult: float = 1.0
+    sl_buffer_atr_mult: float = 1.2
+    target_rr: float = 1.25
+    trail_distance_mult: float = 0.75
     require_50_above_100: bool = False
     require_100_rising: bool = False
-    slope_check_bars: int = 20
     use_adx: bool = False
 
 
 @dataclass(frozen=True)
-class GapRulesConfig:
-    """Gap filter rules applied at next-morning open before entering queued signals."""
-
-    max_gap_up_pct: Optional[float] = 3.0
-    max_gap_down_pct: Optional[float] = 2.0
-    skip_if_open_below_sl: bool = True
-
-
-@dataclass(frozen=True)
 class PaperConfig:
-    """Paper trading simulation parameters."""
+    """Paper account and position-sizing settings."""
 
-    start_capital: float = 100000.0
+    start_capital: float = 100_000.0
     risk_per_trade_pct: float = 1.0
     compounding: bool = True
-    max_position_pct: float = 20.0
     max_open_trades: int = 5
+    max_position_pct: float = 20.0
     one_trade_per_symbol: bool = True
+    slippage_pct: float = 0.05
 
 
 @dataclass(frozen=True)
 class NotificationsConfig:
-    """Notification preferences."""
+    """Notification switches."""
 
     notify_trail_updates: bool = False
-    daily_summary_time: str = "16:15"
 
 
 @dataclass(frozen=True)
-class StorageConfig:
-    """SQLite storage settings."""
+class Config:
+    """Fully resolved application configuration."""
 
-    db_path: str = "data/paper_trades.db"
-
-
-@dataclass(frozen=True)
-class SchedulerConfig:
-    """Scheduler timing and retry settings."""
-
-    max_data_retries: int = 3
-    retry_backoff_seconds: float = 2.0
-
-
-@dataclass(frozen=True)
-class SecretsConfig:
-    """Secrets loaded strictly from environment variables / .env."""
-
-    telegram_bot_token: str = field(default="", repr=False)
-    telegram_chat_id: str = field(default="", repr=False)
-    google_service_account_file: str = field(default="", repr=False)
-    google_service_account_json: str = field(default="", repr=False)
-    google_sheet_name: str = field(default="", repr=False)
-
-    @property
-    def telegram_enabled(self) -> bool:
-        return bool(self.telegram_bot_token and self.telegram_chat_id)
-
-    @property
-    def sheets_enabled(self) -> bool:
-        has_creds = bool(self.google_service_account_file or self.google_service_account_json)
-        return bool(has_creds and self.google_sheet_name)
-
-
-@dataclass(frozen=True)
-class BotConfig:
-    """Top-level validated bot configuration."""
-
-    symbols: tuple[str, ...]
+    base_dir: Path
     symbols_file: str
-    timeframe: str
-    history_bars: int
+    symbols: tuple[str, ...]
     timezone: str
-    evening_scan_time: str
-    morning_entry_time: str
-    market: MarketConfig
+    market_close: str
+    pre_close_minutes: int
+    cache_time: str
+    finalize_delay_minutes: int
+    job_a_timeout_seconds: int
+    max_quote_age_seconds: int
+    max_stale_symbols_pct: float
     strategy: StrategyConfig
-    gap_rules: GapRulesConfig
     paper: PaperConfig
     notifications: NotificationsConfig
-    storage: StorageConfig
-    scheduler: SchedulerConfig
-    secrets: SecretsConfig
+
+    @property
+    def tz(self) -> pytz.BaseTzInfo:
+        """Return the configured timezone object."""
+        return pytz.timezone(self.timezone)
+
+    @property
+    def data_dir(self) -> Path:
+        return self.base_dir / "data"
+
+    @property
+    def history_cache_dir(self) -> Path:
+        return self.data_dir / "history"
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "paper_trades.db"
+
+    @property
+    def log_path(self) -> Path:
+        return self.data_dir / "bot.log"
+
+    @property
+    def market_close_time(self) -> dt_time:
+        return _parse_time(self.market_close, "market_close")
+
+    @property
+    def cache_time_value(self) -> dt_time:
+        return _parse_time(self.cache_time, "cache_time")
 
 
-def _validate_hhmm(value: str, field_name: str) -> tuple[int, int]:
-    parts = value.strip().split(":")
-    if len(parts) != 2:
-        raise ConfigError(f"{field_name} must be in HH:MM format, got {value!r}")
+def _parse_time(value: str, field_name: str) -> dt_time:
     try:
-        hour, minute = int(parts[0]), int(parts[1])
-    except ValueError as exc:
-        raise ConfigError(f"{field_name} must be in HH:MM format, got {value!r}") from exc
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ConfigError(f"{field_name} out of range: {value!r}")
-    return hour, minute
+        hour_s, minute_s = str(value).strip().split(":", 1)
+        hour, minute = int(hour_s), int(minute_s)
+        return dt_time(hour, minute)
+    except (ValueError, AttributeError) as exc:
+        raise ConfigError(f"{field_name} must be 'HH:MM', got {value!r}") from exc
 
 
-def load_symbols_file(path: Path) -> tuple[str, ...]:
-    """Load ticker symbols from a text file (one per line, # comments ignored)."""
+def _read_symbols(path: Path) -> tuple[str, ...]:
     if not path.exists():
-        raise ConfigError(f"Symbols file not found: {path}")
+        raise ConfigError(f"symbols file not found: {path}")
     symbols: list[str] = []
     seen: set[str] = set()
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if line and line not in seen:
-            symbols.append(line)
-            seen.add(line)
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        symbols.append(line)
     if not symbols:
-        raise ConfigError(f"No symbols found in {path}")
+        raise ConfigError(f"symbols file is empty: {path}")
     return tuple(symbols)
 
 
-def _validate_config(cfg: BotConfig) -> None:
-    if not cfg.symbols or any(not isinstance(s, str) or not s.strip() for s in cfg.symbols):
-        raise ConfigError("symbols must be a non-empty list of ticker strings")
+def _require_mapping(raw: Any, name: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{name} must be a mapping in config.yaml")
+    return raw
 
-    if cfg.timeframe not in VALID_TIMEFRAMES:
-        raise ConfigError(
-            f"timeframe {cfg.timeframe!r} not supported; choose from {sorted(VALID_TIMEFRAMES)}"
-        )
 
-    if cfg.history_bars < cfg.strategy.trend_ema:
-        raise ConfigError(
-            f"history_bars ({cfg.history_bars}) must be >= trend_ema ({cfg.strategy.trend_ema})"
-        )
+def _bool(value: Any, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "1"}:
+            return True
+        if lowered in {"false", "no", "0"}:
+            return False
+    raise ConfigError(f"{field_name} must be a boolean, got {value!r}")
 
+
+def _number(value: Any, field_name: str) -> float:
     try:
-        pytz.timezone(cfg.timezone)
-        pytz.timezone(cfg.market.timezone)
-    except pytz.UnknownTimeZoneError as exc:
-        raise ConfigError(f"Unknown timezone: {exc}") from exc
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{field_name} must be numeric, got {value!r}") from exc
+    return number
 
-    start_hm = _validate_hhmm(cfg.market.session_start, "market.session_start")
-    end_hm = _validate_hhmm(cfg.market.session_end, "market.session_end")
-    if start_hm >= end_hm:
-        raise ConfigError("market.session_start must be earlier than market.session_end")
 
-    _validate_hhmm(cfg.evening_scan_time, "evening_scan_time")
-    _validate_hhmm(cfg.morning_entry_time, "morning_entry_time")
-    _validate_hhmm(cfg.notifications.daily_summary_time, "notifications.daily_summary_time")
+def _int(value: Any, field_name: str) -> int:
+    number = _number(value, field_name)
+    if not number.is_integer():
+        raise ConfigError(f"{field_name} must be an integer, got {value!r}")
+    return int(number)
 
-    if not cfg.market.trading_days or any(d not in range(7) for d in cfg.market.trading_days):
-        raise ConfigError("market.trading_days must contain integers in 0..6")
 
-    st = cfg.strategy
-    for name, val in (
-        ("fast_ema", st.fast_ema),
-        ("slow_ema", st.slow_ema),
-        ("trend_ema", st.trend_ema),
-        ("atr_length", st.atr_length),
-        ("support_lookback", st.support_lookback),
-        ("slope_check_bars", st.slope_check_bars),
-    ):
-        if val <= 0:
-            raise ConfigError(f"strategy.{name} must be > 0, got {val}")
-
-    if not (0 <= st.min_pct_above_fast_ema <= 100):
-        raise ConfigError("strategy.min_pct_above_fast_ema must be between 0 and 100")
-    if st.sl_buffer_atr_mult < 0:
-        raise ConfigError("strategy.sl_buffer_atr_mult must be >= 0")
-    if st.target_rr <= 0:
-        raise ConfigError("strategy.target_rr must be > 0")
-    if st.trail_distance_mult <= 0:
-        raise ConfigError("strategy.trail_distance_mult must be > 0")
-
-    if st.require_50_above_100 or st.require_100_rising or st.use_adx:
+def _build_strategy(raw: Any) -> StrategyConfig:
+    values = _require_mapping(raw, "strategy")
+    cfg = StrategyConfig(
+        fast_ema=_int(values.get("fast_ema", 20), "strategy.fast_ema"),
+        slow_ema=_int(values.get("slow_ema", 50), "strategy.slow_ema"),
+        trend_ema=_int(values.get("trend_ema", 50), "strategy.trend_ema"),
+        atr_length=_int(values.get("atr_length", 14), "strategy.atr_length"),
+        support_lookback=_int(values.get("support_lookback", 5), "strategy.support_lookback"),
+        min_pct_above_fast_ema=_number(
+            values.get("min_pct_above_fast_ema", 60), "strategy.min_pct_above_fast_ema"
+        ),
+        require_bullish_candle=_bool(
+            values.get("require_bullish_candle", True), "strategy.require_bullish_candle"
+        ),
+        support_candle_can_trigger=_bool(
+            values.get("support_candle_can_trigger", False),
+            "strategy.support_candle_can_trigger",
+        ),
+        sl_buffer_atr_mult=_number(
+            values.get("sl_buffer_atr_mult", 1.2), "strategy.sl_buffer_atr_mult"
+        ),
+        target_rr=_number(values.get("target_rr", 1.25), "strategy.target_rr"),
+        trail_distance_mult=_number(
+            values.get("trail_distance_mult", 0.75), "strategy.trail_distance_mult"
+        ),
+        require_50_above_100=_bool(
+            values.get("require_50_above_100", False), "strategy.require_50_above_100"
+        ),
+        require_100_rising=_bool(
+            values.get("require_100_rising", False), "strategy.require_100_rising"
+        ),
+        use_adx=_bool(values.get("use_adx", False), "strategy.use_adx"),
+    )
+    # These filters are intentionally not part of the specified strategy.
+    unsupported = {
+        "require_50_above_100": cfg.require_50_above_100,
+        "require_100_rising": cfg.require_100_rising,
+        "use_adx": cfg.use_adx,
+        "support_candle_can_trigger": cfg.support_candle_can_trigger,
+    }
+    enabled = [name for name, is_on in unsupported.items() if is_on]
+    if enabled:
         raise ConfigError(
-            "require_50_above_100, require_100_rising, and use_adx must remain false "
-            "to preserve the exact Reversal Swing strategy specification"
+            "These filters are OFF in the specified Reversal Swing strategy and are not "
+            f"implemented: {', '.join(enabled)}. Keep them false."
         )
+    if cfg.fast_ema <= 0 or cfg.slow_ema <= 0 or cfg.trend_ema <= 0:
+        raise ConfigError("EMA lengths must be positive")
+    if cfg.atr_length <= 0:
+        raise ConfigError("strategy.atr_length must be positive")
+    if cfg.support_lookback < 1:
+        raise ConfigError("strategy.support_lookback must be at least 1")
+    if cfg.target_rr <= 0 or cfg.trail_distance_mult <= 0 or cfg.sl_buffer_atr_mult < 0:
+        raise ConfigError("target_rr/trail_distance_mult must be > 0 and sl buffer >= 0")
+    return cfg
 
-    if cfg.gap_rules.max_gap_up_pct is not None and cfg.gap_rules.max_gap_up_pct < 0:
-        raise ConfigError("gap_rules.max_gap_up_pct must be >= 0")
-    if cfg.gap_rules.max_gap_down_pct is not None and cfg.gap_rules.max_gap_down_pct < 0:
-        raise ConfigError("gap_rules.max_gap_down_pct must be >= 0")
 
-    pp = cfg.paper
-    if pp.start_capital <= 0:
+def _build_paper(raw: Any) -> PaperConfig:
+    values = _require_mapping(raw, "paper")
+    cfg = PaperConfig(
+        start_capital=_number(values.get("start_capital", 100000), "paper.start_capital"),
+        risk_per_trade_pct=_number(
+            values.get("risk_per_trade_pct", 1.0), "paper.risk_per_trade_pct"
+        ),
+        compounding=_bool(values.get("compounding", True), "paper.compounding"),
+        max_open_trades=_int(values.get("max_open_trades", 5), "paper.max_open_trades"),
+        max_position_pct=_number(
+            values.get("max_position_pct", 20), "paper.max_position_pct"
+        ),
+        one_trade_per_symbol=_bool(
+            values.get("one_trade_per_symbol", True), "paper.one_trade_per_symbol"
+        ),
+        slippage_pct=_number(values.get("slippage_pct", 0.05), "paper.slippage_pct"),
+    )
+    if cfg.start_capital <= 0:
         raise ConfigError("paper.start_capital must be > 0")
-    if pp.risk_per_trade_pct <= 0:
-        raise ConfigError("paper.risk_per_trade_pct must be > 0")
-    if not (0 < pp.max_position_pct <= 100):
-        raise ConfigError("paper.max_position_pct must be in (0, 100]")
-    if pp.max_open_trades < 1:
+    if not 0 < cfg.risk_per_trade_pct <= 100:
+        raise ConfigError("paper.risk_per_trade_pct must be in (0, 100]")
+    if cfg.max_open_trades < 1:
         raise ConfigError("paper.max_open_trades must be >= 1")
+    if not 0 < cfg.max_position_pct <= 100:
+        raise ConfigError("paper.max_position_pct must be in (0, 100]")
+    if cfg.slippage_pct < 0:
+        raise ConfigError("paper.slippage_pct must be >= 0")
+    return cfg
 
-    if cfg.scheduler.max_data_retries < 1:
-        raise ConfigError("scheduler.max_data_retries must be >= 1")
 
-
-def load_config(
-    config_path: str | Path = "config.yaml",
-    env_path: str | Path | None = ".env",
-) -> BotConfig:
-    """Load and validate configuration from YAML, symbols file, and environment variables."""
-    config_file = Path(config_path)
-    if not config_file.exists():
-        raise ConfigError(f"Config file not found: {config_file}")
-
-    if env_path is not None:
-        env_file = Path(env_path)
-        if env_file.exists():
-            load_dotenv(env_file, override=False)
-
-    raw: dict[str, Any] = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
-
-    symbols_file = str(raw.get("symbols_file", "symbols.txt"))
-    if "symbols" in raw and raw["symbols"]:
-        symbols = tuple(str(s).strip() for s in raw["symbols"] if str(s).strip())
-    else:
-        sym_path = Path(symbols_file)
-        if not sym_path.is_absolute():
-            sym_path = config_file.parent / sym_path
-        symbols = load_symbols_file(sym_path)
-
-    tz_str = str(raw.get("timezone", "Asia/Kolkata"))
-    market_raw = raw.get("market", {})
-    strategy_raw = raw.get("strategy", {})
-    gap_raw = raw.get("gap_rules", {})
-    paper_raw = raw.get("paper", {})
-    notif_raw = raw.get("notifications", {})
-    storage_raw = raw.get("storage", {})
-    sched_raw = raw.get("scheduler", {})
-
-    max_gap_up = gap_raw.get("max_gap_up_pct", 3.0)
-    max_gap_down = gap_raw.get("max_gap_down_pct", 2.0)
-
-    cfg = BotConfig(
-        symbols=symbols,
-        symbols_file=symbols_file,
-        timeframe=str(raw.get("timeframe", "1d")),
-        history_bars=int(raw.get("history_bars", 300)),
-        timezone=tz_str,
-        evening_scan_time=str(raw.get("evening_scan_time", "16:00")),
-        morning_entry_time=str(raw.get("morning_entry_time", "09:20")),
-        market=MarketConfig(
-            name=str(market_raw.get("name", "NSE")),
-            timezone=str(market_raw.get("timezone", tz_str)),
-            session_start=str(market_raw.get("session_start", "09:15")),
-            session_end=str(market_raw.get("session_end", "15:30")),
-            trading_days=tuple(market_raw.get("trading_days", [0, 1, 2, 3, 4])),
-        ),
-        strategy=StrategyConfig(
-            fast_ema=int(strategy_raw.get("fast_ema", 20)),
-            slow_ema=int(strategy_raw.get("slow_ema", 50)),
-            trend_ema=int(strategy_raw.get("trend_ema", 100)),
-            atr_length=int(strategy_raw.get("atr_length", 14)),
-            support_lookback=int(strategy_raw.get("support_lookback", 5)),
-            min_pct_above_fast_ema=float(strategy_raw.get("min_pct_above_fast_ema", 60)),
-            require_bullish_candle=bool(strategy_raw.get("require_bullish_candle", True)),
-            support_candle_can_trigger=bool(strategy_raw.get("support_candle_can_trigger", False)),
-            sl_buffer_atr_mult=float(strategy_raw.get("sl_buffer_atr_mult", 1.8)),
-            target_rr=float(strategy_raw.get("target_rr", 1.2)),
-            trail_distance_mult=float(strategy_raw.get("trail_distance_mult", 1.0)),
-            require_50_above_100=bool(strategy_raw.get("require_50_above_100", False)),
-            require_100_rising=bool(strategy_raw.get("require_100_rising", False)),
-            slope_check_bars=int(strategy_raw.get("slope_check_bars", 20)),
-            use_adx=bool(strategy_raw.get("use_adx", False)),
-        ),
-        gap_rules=GapRulesConfig(
-            max_gap_up_pct=float(max_gap_up) if max_gap_up is not None else None,
-            max_gap_down_pct=float(max_gap_down) if max_gap_down is not None else None,
-            skip_if_open_below_sl=bool(gap_raw.get("skip_if_open_below_sl", True)),
-        ),
-        paper=PaperConfig(
-            start_capital=float(paper_raw.get("start_capital", 100000)),
-            risk_per_trade_pct=float(paper_raw.get("risk_per_trade_pct", 1.0)),
-            compounding=bool(paper_raw.get("compounding", True)),
-            max_position_pct=float(paper_raw.get("max_position_pct", 20.0)),
-            max_open_trades=int(paper_raw.get("max_open_trades", 5)),
-            one_trade_per_symbol=bool(paper_raw.get("one_trade_per_symbol", True)),
-        ),
-        notifications=NotificationsConfig(
-            notify_trail_updates=bool(notif_raw.get("notify_trail_updates", False)),
-            daily_summary_time=str(notif_raw.get("daily_summary_time", "16:15")),
-        ),
-        storage=StorageConfig(
-            db_path=os.getenv("DB_PATH", "").strip()
-            or str(storage_raw.get("db_path", "data/paper_trades.db")),
-        ),
-        scheduler=SchedulerConfig(
-            max_data_retries=int(sched_raw.get("max_data_retries", 3)),
-            retry_backoff_seconds=float(sched_raw.get("retry_backoff_seconds", 2.0)),
-        ),
-        secrets=SecretsConfig(
-            telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
-            telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
-            google_service_account_file=os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip(),
-            google_service_account_json=os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip(),
-            google_sheet_name=os.getenv("GOOGLE_SHEET_NAME", "").strip(),
-        ),
+def _build_notifications(raw: Any) -> NotificationsConfig:
+    values = _require_mapping(raw, "notifications")
+    return NotificationsConfig(
+        notify_trail_updates=_bool(
+            values.get("notify_trail_updates", False), "notifications.notify_trail_updates"
+        )
     )
 
-    _validate_config(cfg)
-    return cfg
+
+def load_config(path: str | Path) -> Config:
+    """Load and validate ``config.yaml`` plus its symbol list.
+
+    Paths in the YAML are resolved relative to the directory containing the
+    config file. Environment secrets are loaded separately by the run scripts.
+    """
+    config_path = Path(path).resolve()
+    if not config_path.exists():
+        raise ConfigError(f"config file not found: {config_path}")
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ConfigError("config.yaml must contain a mapping at the top level")
+
+    base_dir = config_path.parent
+    symbols_file = str(raw.get("symbols_file", "symbols.txt"))
+    symbols_path = Path(symbols_file)
+    if not symbols_path.is_absolute():
+        symbols_path = base_dir / symbols_path
+
+    timezone = str(raw.get("timezone", "Asia/Kolkata"))
+    try:
+        pytz.timezone(timezone)
+    except pytz.UnknownTimeZoneError as exc:
+        raise ConfigError(f"unknown timezone: {timezone!r}") from exc
+
+    pre_close = _int(raw.get("pre_close_minutes", 10), "pre_close_minutes")
+    delay = _int(raw.get("finalize_delay_minutes", 25), "finalize_delay_minutes")
+    timeout = _int(raw.get("job_a_timeout_seconds", 90), "job_a_timeout_seconds")
+    max_age = _int(raw.get("max_quote_age_seconds", 90), "max_quote_age_seconds")
+    stale_pct = _number(raw.get("max_stale_symbols_pct", 20), "max_stale_symbols_pct")
+    if pre_close < 0 or delay < 0:
+        raise ConfigError("pre_close_minutes and finalize_delay_minutes must be >= 0")
+    if timeout <= 0:
+        raise ConfigError("job_a_timeout_seconds must be > 0")
+    if max_age <= 0:
+        raise ConfigError("max_quote_age_seconds must be > 0")
+    if not 0 <= stale_pct <= 100:
+        raise ConfigError("max_stale_symbols_pct must be in [0, 100]")
+
+    market_close_value = str(raw.get("market_close", "15:30"))
+    cache_time_value = str(raw.get("cache_time", "15:00"))
+    _parse_time(market_close_value, "market_close")
+    _parse_time(cache_time_value, "cache_time")
+
+    return Config(
+        base_dir=base_dir,
+        symbols_file=symbols_file,
+        symbols=_read_symbols(symbols_path),
+        timezone=timezone,
+        market_close=market_close_value,
+        pre_close_minutes=pre_close,
+        cache_time=cache_time_value,
+        finalize_delay_minutes=delay,
+        job_a_timeout_seconds=timeout,
+        max_quote_age_seconds=max_age,
+        max_stale_symbols_pct=stale_pct,
+        strategy=_build_strategy(raw.get("strategy", {})),
+        paper=_build_paper(raw.get("paper", {})),
+        notifications=_build_notifications(raw.get("notifications", {})),
+    )

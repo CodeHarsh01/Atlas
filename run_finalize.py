@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Job 0: cache daily history (run around cache_time, default 15:00 IST)."""
+"""Job B: final-candle management and signal confirmation.
+
+Scheduled at market close plus ``finalize_delay_minutes`` (default 15:55 IST).
+"""
 
 from __future__ import annotations
 
@@ -8,17 +11,17 @@ import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-if str(BASE_DIR.parent) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR.parent))
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-from reversal_swing_bot.bot.jobs import run_cache  # noqa: E402
-from reversal_swing_bot.bot.runtime import bootstrap, resolve_cache_dir  # noqa: E402
+from bot.jobs import run_finalize  # noqa: E402
+from bot.runtime import bootstrap, resolve_cache_dir  # noqa: E402
 
 
 def main() -> int:
     config, provider, storage, notifier, sheets, calendar = bootstrap(BASE_DIR)
     try:
-        result = run_cache(
+        result = run_finalize(
             config=config,
             storage=storage,
             provider=provider,
@@ -28,7 +31,7 @@ def main() -> int:
             cache_dir=resolve_cache_dir(config),
         )
         logging.getLogger("reversal_swing_bot").info(
-            "CACHE result: %s (%s)", result.status, result.message
+            "FINALIZE result: %s", result.status
         )
         return 0 if result.status != "FAILED" else 1
     finally:

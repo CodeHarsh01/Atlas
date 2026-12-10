@@ -7,12 +7,12 @@ from dataclasses import replace
 import pandas as pd
 import pytest
 
-from reversal_swing_bot.bot.config import (
+from bot.config import (
     ConfigError,
     load_config,
 )
-from reversal_swing_bot.bot.paper_engine import create_paper_trade
-from reversal_swing_bot.bot.storage import HistoryCache
+from bot.paper_engine import create_paper_trade
+from bot.storage import HistoryCache
 
 
 def _write_minimal_config(tmp_path, strategy: str = "") -> None:

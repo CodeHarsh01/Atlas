@@ -6,8 +6,8 @@ from dataclasses import replace
 
 import pandas as pd
 
-from reversal_swing_bot.bot.indicators import add_indicators, ema, series_max_drawdown_pct
-from reversal_swing_bot.bot.strategy import (
+from bot.indicators import add_indicators, ema, series_max_drawdown_pct
+from bot.strategy import (
     append_provisional_candle,
     compute_pct_above,
     evaluate_signals,

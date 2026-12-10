@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from reversal_swing_bot.backtest import format_stats_table, run_backtest
+from backtest import format_stats_table, run_backtest
 
 from conftest import append_candle, build_signal_frame
 

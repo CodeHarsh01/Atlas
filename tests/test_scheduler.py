@@ -7,7 +7,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from reversal_swing_bot.main import (
+from main import (
     JOB_GRACE_SECONDS,
     BotService,
     _resolve_db_path,

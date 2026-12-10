@@ -1,1 +1,1 @@
-"""Reversal Swing Daily Paper Trading Bot package."""
+"""Internal implementation package for the Reversal Swing bot."""

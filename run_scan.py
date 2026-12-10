@@ -11,11 +11,11 @@ import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-if str(BASE_DIR.parent) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR.parent))
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-from reversal_swing_bot.bot.jobs import run_scan  # noqa: E402
-from reversal_swing_bot.bot.runtime import bootstrap, resolve_cache_dir  # noqa: E402
+from bot.jobs import run_scan  # noqa: E402
+from bot.runtime import bootstrap, resolve_cache_dir  # noqa: E402
 
 
 def main() -> int:

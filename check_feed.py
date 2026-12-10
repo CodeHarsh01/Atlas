@@ -15,13 +15,13 @@ import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-if str(BASE_DIR.parent) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR.parent))
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-from reversal_swing_bot.bot.config import load_config  # noqa: E402
-from reversal_swing_bot.bot.market_hours import local_now  # noqa: E402
-from reversal_swing_bot.bot.providers import YFinanceProvider  # noqa: E402
-from reversal_swing_bot.bot.runtime import load_environment, setup_logging  # noqa: E402
+from bot.config import load_config  # noqa: E402
+from bot.market_hours import local_now  # noqa: E402
+from bot.providers import YFinanceProvider  # noqa: E402
+from bot.runtime import load_environment, setup_logging  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:

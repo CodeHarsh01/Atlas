@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from reversal_swing_bot.bot.jobs import (
+from bot.jobs import (
     JOB_FINALIZE,
     JOB_SCAN,
     run_cache,
@@ -16,9 +16,9 @@ from reversal_swing_bot.bot.jobs import (
     run_repair,
     run_scan,
 )
-from reversal_swing_bot.bot.market_hours import HolidayCalendar, job_a_datetime
-from reversal_swing_bot.bot.paper_engine import create_paper_trade, generate_trade_id
-from reversal_swing_bot.bot.storage import HistoryCache
+from bot.market_hours import HolidayCalendar, job_a_datetime
+from bot.paper_engine import create_paper_trade, generate_trade_id
+from bot.storage import HistoryCache
 
 from conftest import (
     FakeClock,

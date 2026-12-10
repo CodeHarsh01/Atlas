@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from reversal_swing_bot.bot.paper_engine import create_paper_trade
-from reversal_swing_bot.bot.sheets import (
+from bot.paper_engine import create_paper_trade
+from bot.sheets import (
     SIGNAL_HEADERS,
     TRADE_HEADERS,
     SheetsClient,
@@ -14,7 +14,7 @@ from reversal_swing_bot.bot.sheets import (
     _signal_row,
     _trade_row,
 )
-from reversal_swing_bot.bot.telegram_notifier import TelegramNotifier
+from bot.telegram_notifier import TelegramNotifier
 
 
 # -------------------------------------------------------------------- Sheets

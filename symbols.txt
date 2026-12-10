@@ -1,4 +1,4 @@
-# Nifty 100 (.NS) default watchlist for Reversal Swing Daily Bot
+# Nifty 100 (.NS) default watchlist for the Reversal Swing Daily bot.
 RELIANCE.NS
 TCS.NS
 HDFCBANK.NS

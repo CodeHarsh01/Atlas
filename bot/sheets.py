@@ -1,261 +1,462 @@
-"""Google Sheets writer with automatic worksheet creation, queuing, and batching."""
+"""Google Sheets output (batched writes, retries, never blocks trading).
+
+Service-account credentials come from ``GOOGLE_SERVICE_ACCOUNT_FILE`` and the
+spreadsheet name from ``GOOGLE_SHEET_NAME``. If either is absent the client is a
+silent no-op, which keeps the bot usable with SQLite + Telegram only.
+"""
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
-from collections import deque
+import os
+import time
 from datetime import datetime
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional, Sequence
 
-import gspread
-import pytz
-from google.oauth2.service_account import Credentials
+from .paper_engine import PaperTrade
 
-from bot.config import SecretsConfig
-from bot.paper_engine import PaperTrade, TradeStats
 
-logger = logging.getLogger(__name__)
+LOGGER = logging.getLogger(__name__)
 
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
-]
-
-TRADES_HEADERS = [
+TRADE_HEADERS = [
     "Trade ID",
     "Symbol",
-    "Timeframe",
+    "Signal Date",
     "Entry Time",
     "Entry Price",
     "Initial SL",
     "Target",
     "Risk Points",
+    "Trail Distance",
     "Qty",
-    "Equity Before Trade",
+    "Equity Before",
     "Risk Amount",
     "Status",
     "Target Hit",
     "Target Hit Time",
     "Current/Final SL",
+    "Signal Status",
     "Exit Time",
     "Exit Price",
     "Exit Reason",
     "PnL Points",
     "PnL (R)",
     "PnL Amount",
-    "Equity After Trade",
+    "Equity After",
 ]
 
+SIGNAL_HEADERS = [
+    "Date",
+    "Symbol",
+    "Scan Price",
+    "EMA20",
+    "EMA50",
+    "EMA100",
+    "ATR",
+    "Decision",
+    "Reason",
+    "Quote Staleness (s)",
+    "Final Status",
+]
+
+SCAN_HEADERS = [
+    "Date",
+    "Job",
+    "Start",
+    "Duration",
+    "Status",
+    "Symbols Scanned",
+    "Stale Symbols",
+    "Avg Quote Staleness",
+    "Max Quote Staleness",
+    "Signals",
+    "Entered",
+    "Skipped",
+]
+
+LOG_HEADERS = ["Timestamp", "Level", "Job", "Message"]
 SUMMARY_HEADERS = ["Metric", "Value"]
-LOG_HEADERS = ["Timestamp", "Level", "Event", "Details"]
+
+SUMMARY_ORDER = [
+    ("total_trades", "Total Trades"),
+    ("wins", "Wins"),
+    ("losses", "Losses"),
+    ("win_rate_pct", "Win Rate %"),
+    ("total_points", "Total Points"),
+    ("avg_points", "Average Points / Trade"),
+    ("avg_r", "Average R / Trade"),
+    ("target_hits", "Target Hits"),
+    ("signals_confirmed", "Signals Confirmed"),
+    ("signals_flipped", "Signals Flipped"),
+    ("flip_rate_pct", "Flip Rate %"),
+    ("skipped_count", "Skipped Count"),
+    ("best_trade", "Best Trade"),
+    ("worst_trade", "Worst Trade"),
+    ("current_equity", "Current Equity"),
+    ("peak_equity", "Peak Equity"),
+    ("max_drawdown_pct", "Max Drawdown %"),
+    ("return_pct", "Return % Since Start"),
+]
 
 
-def _trade_to_row(trade: PaperTrade) -> list[Any]:
+class SheetsClient:
+    """Best-effort Google Sheets writer. Every public method is failure-safe."""
+
+    def __init__(
+        self,
+        service_account_file: str | Path | None,
+        sheet_name: str | None,
+        *,
+        base_dir: str | Path | None = None,
+        service_account_info: Optional[dict[str, Any]] = None,
+        enabled: Optional[bool] = None,
+        max_retries: int = 3,
+        retry_backoff_seconds: float = 1.0,
+        sleep_func: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.base_dir = Path(base_dir) if base_dir else Path.cwd()
+        self.sheet_name = (sheet_name or "").strip()
+        raw_file = str(service_account_file or "").strip()
+        self.service_account_file: Optional[Path] = None
+        if raw_file:
+            path = Path(raw_file)
+            self.service_account_file = path if path.is_absolute() else self.base_dir / path
+        self._service_account_info = service_account_info
+        self.max_retries = max(1, int(max_retries))
+        self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self._sleep = sleep_func
+        if enabled is False:
+            self._enabled = False
+        elif enabled is True:
+            self._enabled = True
+        else:
+            self._enabled = bool(
+                self.sheet_name
+                and (
+                    self._service_account_info is not None
+                    or (
+                        self.service_account_file is not None
+                        and self.service_account_file.exists()
+                    )
+                )
+            )
+        self._client: Any = None
+        self._spreadsheet: Any = None
+        self._worksheets: dict[str, Any] = {}
+
+    @classmethod
+    def from_env(cls, base_dir: str | Path) -> "SheetsClient":
+        """Build from env; accepts raw JSON or a file path for credentials."""
+        raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+        raw_file = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
+        info: Optional[dict[str, Any]] = None
+        if raw_json:
+            if raw_json.lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(raw_json)
+                    info = parsed if isinstance(parsed, dict) else None
+                except json.JSONDecodeError:
+                    LOGGER.error(
+                        "GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON; Sheets disabled"
+                    )
+                    info = None
+                    raw_file = ""
+            else:
+                # Accept a path in the JSON variable for local convenience.
+                raw_file = raw_json
+        return cls(
+            raw_file or os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", ""),
+            os.environ.get("GOOGLE_SHEET_NAME", ""),
+            base_dir=base_dir,
+            service_account_info=info,
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    # ----------------------------------------------------------------- plumbing
+    def _ensure(self) -> bool:
+        if not self._enabled:
+            return False
+        if self._spreadsheet is not None:
+            return True
+        if self._service_account_info is None and (
+            not self.service_account_file or not self.service_account_file.exists()
+        ):
+            LOGGER.warning("Google Sheets disabled: service account credentials not found")
+            self._enabled = False
+            return False
+        try:
+            import gspread
+            from google.oauth2.service_account import Credentials
+
+            scopes = [
+                "https://www.googleapis.com/auth/spreadsheets",
+                "https://www.googleapis.com/auth/drive",
+            ]
+            if self._service_account_info is not None:
+                credentials = Credentials.from_service_account_info(
+                    self._service_account_info, scopes=scopes
+                )
+            else:
+                credentials = Credentials.from_service_account_file(
+                    str(self.service_account_file), scopes=scopes
+                )
+            self._client = gspread.authorize(credentials)
+            try:
+                self._spreadsheet = self._client.open(self.sheet_name)
+            except Exception:
+                self._spreadsheet = self._client.open_by_key(self.sheet_name)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.error("Google Sheets disabled: %s", type(exc).__name__)
+            self._enabled = False
+            return False
+
+    def _retry(self, operation: Callable[[], Any], label: str) -> Any:
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                return operation()
+            except Exception as exc:  # noqa: BLE001
+                if attempt < self.max_retries:
+                    LOGGER.warning(
+                        "Sheets %s failed (attempt %s/%s): %s",
+                        label,
+                        attempt,
+                        self.max_retries,
+                        type(exc).__name__,
+                    )
+                    self._sleep(self.retry_backoff_seconds * attempt)
+                else:
+                    LOGGER.error(
+                        "Sheets %s failed permanently: %s", label, type(exc).__name__
+                    )
+        return None
+
+    def _worksheet(self, title: str, headers: Sequence[str]) -> Any:
+        if not self._ensure():
+            return None
+        if title in self._worksheets:
+            return self._worksheets[title]
+        try:
+            import gspread
+
+            try:
+                worksheet = self._spreadsheet.worksheet(title)
+            except gspread.WorksheetNotFound:
+                worksheet = self._spreadsheet.add_worksheet(
+                    title=title, rows=1000, cols=max(len(headers), 10)
+                )
+            values = worksheet.get_all_values()
+            if not values:
+                worksheet.update(values=[list(headers)], range_name="A1")
+            self._worksheets[title] = worksheet
+            return worksheet
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.error("Could not open/create sheet %s: %s", title, type(exc).__name__)
+            return None
+
+    def _batch_write(
+        self,
+        worksheet: Any,
+        headers: Sequence[str],
+        key_columns: Sequence[int],
+        rows: Sequence[Sequence[Any]],
+    ) -> bool:
+        """Upsert rows by key in a single Spreadsheet.batch_update call."""
+        if worksheet is None or not rows:
+            return False
+
+        def operation() -> bool:
+            existing_values = worksheet.get_all_values()
+            if not existing_values:
+                existing_values = [list(headers)]
+            key_to_row: dict[tuple[Any, ...], int] = {}
+            for row_number, row in enumerate(existing_values[1:], start=2):
+                key = tuple(row[col] if col < len(row) else "" for col in key_columns)
+                if any(str(part).strip() for part in key):
+                    key_to_row[key] = row_number
+
+            next_row = max(len(existing_values) + 1, 2)
+            updates: list[dict[str, Any]] = []
+            new_rows = 0
+            for row in rows:
+                values = list(row)
+                key = tuple(str(values[col]) if col < len(values) else "" for col in key_columns)
+                row_number = key_to_row.get(key)
+                if row_number is None:
+                    row_number = next_row
+                    next_row += 1
+                    new_rows += 1
+                    key_to_row[key] = row_number
+                last_col = _column_letter(len(headers))
+                updates.append(
+                    {
+                        "range": f"'{worksheet.title}'!A{row_number}:{last_col}{row_number}",
+                        "values": [values],
+                    }
+                )
+            if new_rows:
+                worksheet.add_rows(new_rows)
+            self._spreadsheet.batch_update(updates, value_input_option="USER_ENTERED")
+            return True
+
+        return bool(self._retry(operation, f"write {worksheet.title}"))
+
+    # ------------------------------------------------------------------- public
+    def sync_trades(self, trades: Sequence[PaperTrade]) -> bool:
+        """Append new trades and update existing rows by Trade ID."""
+        if not self._enabled or not trades:
+            return False
+        worksheet = self._worksheet("Trades", TRADE_HEADERS)
+        if worksheet is None:
+            return False
+        rows = [_trade_row(trade) for trade in trades]
+        return self._batch_write(worksheet, TRADE_HEADERS, [0], rows)
+
+    def sync_signals(self, signals: Sequence[dict[str, Any]]) -> bool:
+        """Upsert signal rows by (Date, Symbol)."""
+        if not self._enabled or not signals:
+            return False
+        worksheet = self._worksheet("Signals", SIGNAL_HEADERS)
+        if worksheet is None:
+            return False
+        rows = [_signal_row(signal) for signal in signals]
+        return self._batch_write(worksheet, SIGNAL_HEADERS, [0, 1], rows)
+
+    def upsert_scan(self, scan: dict[str, Any]) -> bool:
+        """Upsert the one Scans row for this (Date, Job)."""
+        if not self._enabled or not scan:
+            return False
+        worksheet = self._worksheet("Scans", SCAN_HEADERS)
+        if worksheet is None:
+            return False
+        row = [
+            scan.get("date", ""),
+            scan.get("job", ""),
+            scan.get("start", ""),
+            _number(scan.get("duration_seconds")),
+            scan.get("status", ""),
+            scan.get("symbols_scanned", 0),
+            scan.get("stale_count", 0),
+            _number(scan.get("avg_staleness")),
+            _number(scan.get("max_staleness")),
+            scan.get("signals_found", 0),
+            scan.get("trades_entered", 0),
+            scan.get("skipped", 0),
+        ]
+        return self._batch_write(worksheet, SCAN_HEADERS, [0, 1], [row])
+
+    def write_summary(self, metrics: dict[str, Any]) -> bool:
+        """Rewrite the Summary metric/value table."""
+        if not self._enabled or not metrics:
+            return False
+        worksheet = self._worksheet("Summary", SUMMARY_HEADERS)
+        if worksheet is None:
+            return False
+        rows = [list(SUMMARY_HEADERS)]
+        for key, label in SUMMARY_ORDER:
+            rows.append([label, _summary_value(metrics.get(key))])
+
+        def operation() -> bool:
+            worksheet.update(values=rows, range_name="A1:B" + str(len(rows)))
+            return True
+
+        return bool(self._retry(operation, "write Summary"))
+
+    def append_logs(self, events: Sequence[dict[str, Any]]) -> bool:
+        """Append timestamped log rows in one batched call."""
+        if not self._enabled or not events:
+            return False
+        worksheet = self._worksheet("Log", LOG_HEADERS)
+        if worksheet is None:
+            return False
+        rows = [
+            [
+                event.get("timestamp", datetime.now().isoformat(timespec="seconds")),
+                event.get("level", "INFO"),
+                event.get("job", ""),
+                str(event.get("message", ""))[:2000],
+            ]
+            for event in events
+        ]
+
+        def operation() -> bool:
+            worksheet.append_rows(rows, value_input_option="USER_ENTERED")
+            return True
+
+        return bool(self._retry(operation, "append Log"))
+
+
+def _column_letter(number: int) -> str:
+    """1 -> A, 26 -> Z, 27 -> AA."""
+    if number < 1:
+        return "A"
+    letters = ""
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
+
+
+def _number(value: Any, digits: int = 4) -> Any:
+    if value is None or value == "":
+        return ""
+    try:
+        return round(float(value), digits)
+    except (TypeError, ValueError):
+        return value
+
+
+def _summary_value(value: Any) -> Any:
+    if isinstance(value, bool):
+        return "YES" if value else "NO"
+    return _number(value, 4) if isinstance(value, (int, float)) else ("" if value is None else value)
+
+
+def _trade_row(trade: PaperTrade) -> list[Any]:
     return [
         trade.id,
         trade.symbol,
-        trade.timeframe,
+        trade.signal_date,
         trade.entry_time,
-        round(trade.entry_price, 4),
-        round(trade.initial_sl, 4),
-        round(trade.target, 4),
-        round(trade.risk_points, 4),
-        trade.qty,
-        round(trade.equity_before, 2),
-        round(trade.risk_amount, 2),
+        _number(trade.entry_price, 2),
+        _number(trade.initial_sl, 2),
+        _number(trade.target, 2),
+        _number(trade.risk_points, 2),
+        _number(trade.trail_distance, 2),
+        int(trade.qty),
+        _number(trade.equity_before, 2),
+        _number(trade.risk_amount, 2),
         trade.status,
         "YES" if trade.target_hit else "NO",
         trade.target_hit_time or "",
-        round(trade.current_sl, 4),
+        _number(trade.current_sl, 2),
+        trade.signal_status,
         trade.exit_time or "",
-        round(trade.exit_price, 4) if trade.exit_price is not None else "",
+        _number(trade.exit_price, 2),
         trade.exit_reason or "",
-        round(trade.pnl_points, 4) if trade.pnl_points is not None else "",
-        round(trade.pnl_r, 4) if trade.pnl_r is not None else "",
-        round(trade.pnl_amount, 2) if trade.pnl_amount is not None else "",
-        round(trade.equity_after, 2) if trade.equity_after is not None else "",
+        _number(trade.pnl_points, 2),
+        _number(trade.pnl_r, 2),
+        _number(trade.pnl_amount, 2),
+        _number(trade.equity_after, 2),
     ]
 
 
-class SheetsWriter:
-    """Non-blocking Google Sheets writer with queued retries and batched updates."""
-
-    def __init__(self, secrets: SecretsConfig, timezone: str = "Asia/Kolkata") -> None:
-        self.enabled = secrets.sheets_enabled
-        self._service_account_file = secrets.google_service_account_file
-        self._service_account_json = secrets.google_service_account_json
-        self._sheet_name = secrets.google_sheet_name
-        self._tz = pytz.timezone(timezone)
-
-        self._spreadsheet: Optional[gspread.Spreadsheet] = None
-        self._ws_trades: Optional[gspread.Worksheet] = None
-        self._ws_summary: Optional[gspread.Worksheet] = None
-        self._ws_log: Optional[gspread.Worksheet] = None
-        self._trade_row_cache: dict[str, int] = {}
-
-        self._pending_trade_appends: deque[PaperTrade] = deque()
-        self._pending_trade_updates: dict[str, PaperTrade] = {}
-        self._pending_summary: Optional[TradeStats] = None
-        self._pending_logs: deque[list[str]] = deque()
-
-        if not self.enabled:
-            logger.info("Google Sheets integration disabled (credentials not configured).")
-
-    def _load_credentials(self) -> Credentials:
-        """Load Google service account credentials from inline JSON/base64 env var or file."""
-        if self._service_account_json:
-            raw = self._service_account_json.strip()
-            if not raw.startswith("{"):
-                raw = base64.b64decode(raw).decode("utf-8")
-            info = json.loads(raw)
-            return Credentials.from_service_account_info(info, scopes=SCOPES)
-        return Credentials.from_service_account_file(self._service_account_file, scopes=SCOPES)
-
-    def _connect(self) -> None:
-        if not self.enabled:
-            return
-        if self._spreadsheet is not None:
-            return
-        creds = self._load_credentials()
-        client = gspread.authorize(creds)
-        self._spreadsheet = client.open(self._sheet_name)
-        self._ws_trades = self._ensure_worksheet("Trades", TRADES_HEADERS)
-        self._ws_summary = self._ensure_worksheet("Summary", SUMMARY_HEADERS)
-        self._ws_log = self._ensure_worksheet("Log", LOG_HEADERS)
-        self._refresh_trade_row_cache()
-
-    def _ensure_worksheet(self, title: str, headers: list[str]) -> gspread.Worksheet:
-        assert self._spreadsheet is not None
-        try:
-            ws = self._spreadsheet.worksheet(title)
-        except gspread.WorksheetNotFound:
-            ws = self._spreadsheet.add_worksheet(title=title, rows=1000, cols=max(20, len(headers)))
-            ws.append_row(headers, value_input_option="USER_ENTERED")
-            return ws
-
-        first_row = ws.row_values(1)
-        if not first_row:
-            ws.append_row(headers, value_input_option="USER_ENTERED")
-        return ws
-
-    def _refresh_trade_row_cache(self) -> None:
-        if self._ws_trades is None:
-            return
-        col_values = self._ws_trades.col_values(1)
-        self._trade_row_cache = {
-            tid: idx for idx, tid in enumerate(col_values, start=1) if idx > 1 and tid
-        }
-
-    def queue_trade_entry(self, trade: PaperTrade) -> None:
-        """Queue a newly opened trade to be appended to the Trades sheet."""
-        if not self.enabled:
-            return
-        self._pending_trade_appends.append(trade)
-        self.flush()
-
-    def queue_trade_update(self, trade: PaperTrade) -> None:
-        """Queue an update to an existing trade row (target hit, trail, or exit)."""
-        if not self.enabled:
-            return
-        self._pending_trade_updates[trade.id] = trade
-        self.flush()
-
-    def queue_summary(self, stats: TradeStats) -> None:
-        """Queue a Summary worksheet update."""
-        if not self.enabled:
-            return
-        self._pending_summary = stats
-        self.flush()
-
-    def queue_log(self, level: str, event: str, details: str = "") -> None:
-        """Queue a timestamped event row for the Log worksheet."""
-        if not self.enabled:
-            return
-        ts = datetime.now(self._tz).strftime("%Y-%m-%d %H:%M:%S")
-        self._pending_logs.append([ts, level, event, details])
-
-    def flush(self) -> bool:
-        """Flush all queued operations to Google Sheets. Returns True if all succeeded."""
-        if not self.enabled:
-            return True
-
-        try:
-            self._connect()
-
-            # 1. Append new trades in one batch
-            if self._pending_trade_appends and self._ws_trades is not None:
-                trades_to_append = list(self._pending_trade_appends)
-                rows = [_trade_to_row(t) for t in trades_to_append]
-                self._ws_trades.append_rows(rows, value_input_option="USER_ENTERED")
-                self._pending_trade_appends.clear()
-                self._refresh_trade_row_cache()
-
-            # 2. Batch-update existing trade rows
-            if self._pending_trade_updates and self._ws_trades is not None:
-                batch_data: list[dict[str, Any]] = []
-                still_missing: dict[str, PaperTrade] = {}
-                for tid, trade in self._pending_trade_updates.items():
-                    row_idx = self._trade_row_cache.get(tid)
-                    if row_idx is None:
-                        self._refresh_trade_row_cache()
-                        row_idx = self._trade_row_cache.get(tid)
-                    if row_idx is None:
-                        still_missing[tid] = trade
-                        continue
-                    batch_data.append(
-                        {
-                            "range": f"A{row_idx}:V{row_idx}",
-                            "values": [_trade_to_row(trade)],
-                        }
-                    )
-                if batch_data:
-                    self._ws_trades.batch_update(batch_data, value_input_option="USER_ENTERED")
-                if still_missing:
-                    # Append any trade that wasn't yet on the sheet
-                    rows = [_trade_to_row(t) for t in still_missing.values()]
-                    self._ws_trades.append_rows(rows, value_input_option="USER_ENTERED")
-                    self._refresh_trade_row_cache()
-                self._pending_trade_updates.clear()
-
-            # 3. Update Summary worksheet
-            if self._pending_summary is not None and self._ws_summary is not None:
-                s = self._pending_summary
-                summary_rows = [
-                    SUMMARY_HEADERS,
-                    ["Total Trades", s.total_trades],
-                    ["Wins", s.wins],
-                    ["Losses", s.losses],
-                    ["Win Rate (%)", round(s.win_rate, 2)],
-                    ["Total PnL Points", round(s.total_pnl_points, 2)],
-                    ["Avg Points / Trade", round(s.avg_points_per_trade, 2)],
-                    ["Target Hits", s.target_hits],
-                    ["Best Trade (pts)", round(s.best_trade, 2)],
-                    ["Worst Trade (pts)", round(s.worst_trade, 2)],
-                    ["Total PnL Amount", round(s.total_pnl_amount, 2)],
-                    ["Current Paper Equity", round(s.current_equity, 2)],
-                    ["Peak Equity", round(s.peak_equity, 2)],
-                    ["Max Drawdown (%)", round(s.max_drawdown_pct, 2)],
-                    ["Total Return (%)", round(s.total_return_pct, 2)],
-                    ["Last Updated", datetime.now(self._tz).strftime("%Y-%m-%d %H:%M:%S")],
-                ]
-                self._ws_summary.update(
-                    range_name=f"A1:B{len(summary_rows)}",
-                    values=summary_rows,
-                    value_input_option="USER_ENTERED",
-                )
-                self._pending_summary = None
-
-            # 4. Append Log rows in one batch
-            if self._pending_logs and self._ws_log is not None:
-                log_rows = list(self._pending_logs)
-                self._ws_log.append_rows(log_rows, value_input_option="USER_ENTERED")
-                self._pending_logs.clear()
-
-            return True
-        except Exception as exc:
-            logger.error("Google Sheets flush failed (queued for retry): %s", exc)
-            # Reset connection on error so next attempt reconnects cleanly
-            self._spreadsheet = None
-            return False
+def _signal_row(signal: dict[str, Any]) -> list[Any]:
+    return [
+        signal.get("date", ""),
+        signal.get("symbol", ""),
+        _number(signal.get("scan_price"), 2),
+        _number(signal.get("ema20"), 2),
+        _number(signal.get("ema50"), 2),
+        _number(signal.get("ema100"), 2),
+        _number(signal.get("atr"), 2),
+        signal.get("decision", ""),
+        signal.get("reason", "") or "",
+        _number(signal.get("quote_staleness_seconds"), 1),
+        signal.get("final_status", "") or "",
+    ]
