@@ -6,9 +6,11 @@ Scheduled at market close minus ``pre_close_minutes`` (default 15:20 IST).
 
 from __future__ import annotations
 
+import argparse
 import logging
 import sys
 from pathlib import Path
+from typing import Optional
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
@@ -18,8 +20,18 @@ from bot.jobs import run_scan  # noqa: E402
 from bot.runtime import bootstrap, resolve_cache_dir  # noqa: E402
 
 
-def main() -> int:
-    config, provider, storage, notifier, sheets, calendar = bootstrap(BASE_DIR)
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Job A: pre-close scan and paper entry")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Simulate without writing to SQLite, Sheets, or Telegram",
+    )
+    args = parser.parse_args(argv)
+
+    config, provider, storage, notifier, sheets, calendar = bootstrap(
+        BASE_DIR, dry_run=args.dry_run
+    )
     try:
         result = run_scan(
             config=config,

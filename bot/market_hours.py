@@ -94,6 +94,16 @@ def is_trading_weekday(day: date, calendar: HolidayCalendar) -> bool:
     return not is_weekend(day) and not calendar.is_holiday(day)
 
 
+def previous_trading_weekday(day: date, calendar: HolidayCalendar) -> date:
+    """Return the most recent trading weekday strictly before ``day``."""
+    candidate = day - timedelta(days=1)
+    for _ in range(30):
+        if is_trading_weekday(candidate, calendar):
+            return candidate
+        candidate -= timedelta(days=1)
+    return day - timedelta(days=1)
+
+
 def close_time_for(day: date, config: Config, calendar: HolidayCalendar) -> dt_time:
     """Early-close time when listed, otherwise the configured market close."""
     early = calendar.early_close(day)

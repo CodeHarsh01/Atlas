@@ -3,6 +3,5 @@ builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-startCommand = "python -u main.py"
-restartPolicyType = "ALWAYS"
-restartPolicyMaxRetries = 10
+startCommand = "python -u run_daily.py"
+restartPolicyType = "NEVER"

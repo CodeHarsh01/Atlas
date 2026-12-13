@@ -23,6 +23,7 @@ from .market_hours import (
     has_today_bars,
     is_trading_weekday,
     local_now,
+    previous_trading_weekday,
 )
 from .paper_engine import (
     PaperTrade,
@@ -487,9 +488,23 @@ def run_scan(
                     ]
                     cache = HistoryCache(cache_dir or config.history_cache_dir)
                     history = cache.load_many(config.symbols)
-                    missing_cache = [symbol for symbol in config.symbols if symbol not in history]
-                    if missing_cache and not deadline.expired():
-                        fetched = provider.get_history(missing_cache, include_today=False)
+                    prev_trading_day = previous_trading_weekday(day, calendar)
+                    needs_refresh: list[str] = []
+                    for symbol in config.symbols:
+                        cached_frame = history.get(symbol)
+                        if cached_frame is None or len(cached_frame) == 0:
+                            needs_refresh.append(symbol)
+                            continue
+                        last_cached = pd.Timestamp(cached_frame.index[-1]).date()
+                        if last_cached < prev_trading_day:
+                            needs_refresh.append(symbol)
+                    if needs_refresh and not deadline.expired():
+                        LOGGER.info(
+                            "Refetching history for %d symbol(s) missing cache through %s",
+                            len(needs_refresh),
+                            prev_trading_day,
+                        )
+                        fetched = provider.get_history(needs_refresh, include_today=False)
                         for symbol, frame in fetched.items():
                             try:
                                 cache.save(symbol, frame)
@@ -719,6 +734,8 @@ def run_finalize(
     clock: Callable[[], float] = time.monotonic,
     finalize_max_attempts: int = 12,
     retry_interval_seconds: float = 300.0,
+    export_db: bool = False,
+    dry_run: bool = False,
     logger: logging.Logger = LOGGER,
 ) -> JobResult:
     """Manage open trades with final candles, replay missed days, recheck flips."""
@@ -967,6 +984,16 @@ def run_finalize(
         scan=scan,
         events=events,
     )
+    if not dry_run and (day.weekday() == 4 or export_db):
+        db_file = getattr(storage, "db_path", None)
+        if db_file and str(db_file) != ":memory:":
+            from .runtime import send_telegram_document
+
+            send_telegram_document(
+                notifier,
+                Path(db_file),
+                caption=f"Reversal Swing DB backup ({day_s})",
+            )
     return JobResult(
         JOB_FINALIZE,
         day_s,

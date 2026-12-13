@@ -16,7 +16,7 @@ import math
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Callable, Optional, Sequence
 
 import numpy as np
@@ -62,12 +62,12 @@ class Quote:
         return _as_local_timestamp(self.timestamp, timezone).date()
 
     def staleness_seconds(self, now: pd.Timestamp, timezone: str) -> Optional[float]:
-        """Age of the last bar in seconds (negative values clamp to zero)."""
+        """Age of the last 1m bar measured from its END (bar start + 1 minute)."""
         if self.timestamp is None:
             return None
         now_local = _as_local_timestamp(now, timezone)
-        last_local = _as_local_timestamp(self.timestamp, timezone)
-        return max(0.0, float((now_local - last_local).total_seconds()))
+        bar_end = _as_local_timestamp(self.timestamp, timezone) + timedelta(minutes=1)
+        return max(0.0, float((now_local - bar_end).total_seconds()))
 
 
 class DataProvider(ABC):

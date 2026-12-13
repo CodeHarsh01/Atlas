@@ -309,6 +309,10 @@ class Storage:
         rows = self._conn.execute("SELECT * FROM trades ORDER BY entry_time, id").fetchall()
         return [_row_to_trade(row) for row in rows]
 
+    def count_trades(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) FROM trades").fetchone()
+        return int(row[0]) if row else 0
+
     def get_open_trades(self) -> list[PaperTrade]:
         rows = self._conn.execute(
             "SELECT * FROM trades WHERE status = 'OPEN' ORDER BY entry_time, id"

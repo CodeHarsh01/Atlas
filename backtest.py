@@ -71,20 +71,24 @@ def run_backtest(
     config: Config,
     *,
     compounding: Optional[bool] = None,
+    entry_mode: str = "pre_close",
+    risk_per_trade_pct: Optional[float] = None,
     start: Optional[str | date] = None,
     end: Optional[str | date] = None,
 ) -> BacktestResult:
     """Replay the strategy across historical daily OHLC data.
 
-    ``data_by_symbol`` must be keyed by symbol and contain lowercase or mixed
-    case OHLCV columns. The engine itself is deterministic: the same input
-    always produces the same trades.
+    ``entry_mode`` may be ``"pre_close"`` (enter on signal day close + slippage)
+    or ``"next_open"`` (enter on the next trading day's open + slippage).
     """
-    paper_cfg = (
-        config.paper
-        if compounding is None
-        else replace(config.paper, compounding=bool(compounding))
-    )
+    if entry_mode not in {"pre_close", "next_open"}:
+        raise ValueError(f"entry_mode must be 'pre_close' or 'next_open', got {entry_mode!r}")
+
+    paper_cfg = config.paper
+    if compounding is not None:
+        paper_cfg = replace(paper_cfg, compounding=bool(compounding))
+    if risk_per_trade_pct is not None:
+        paper_cfg = replace(paper_cfg, risk_per_trade_pct=float(risk_per_trade_pct))
     start_day = _as_date(start)
     end_day = _as_date(end)
 
@@ -123,6 +127,7 @@ def run_backtest(
 
     open_trades: list[PaperTrade] = []
     all_trades: list[PaperTrade] = []
+    pending_next_open: list[tuple[str, str, pd.Series]] = []
     signals = 0
     skipped = 0
     realized_equity = float(paper_cfg.start_capital)
@@ -130,6 +135,58 @@ def run_backtest(
     for stamp in all_dates:
         day = stamp.date()
         day_s = day.isoformat()
+
+        # 0) If entry_mode == "next_open", enter signals queued from the previous day at today's open.
+        if entry_mode == "next_open" and pending_next_open:
+            equity = sizing_equity(paper_cfg.start_capital, all_trades, paper_cfg.compounding)
+            slip = paper_cfg.slippage_pct / 100.0
+            for symbol, sig_day_s, sig_row in pending_next_open:
+                frame = evaluated.get(symbol)
+                if frame is None or stamp not in frame.index:
+                    skipped += 1
+                    continue
+                if paper_cfg.one_trade_per_symbol and any(t.symbol == symbol for t in open_trades):
+                    skipped += 1
+                    continue
+                if len(open_trades) >= paper_cfg.max_open_trades:
+                    skipped += 1
+                    continue
+                cur_row = frame.loc[stamp]
+                if isinstance(cur_row, pd.DataFrame):
+                    cur_row = cur_row.iloc[-1]
+                open_px = _float(cur_row.get("open"))
+                ema50 = _float(sig_row.get("ema_slow"))
+                atr_value = _float(sig_row.get("atr"))
+                sig_close = _float(sig_row.get("close"))
+                if not _finite(open_px) or not _finite(ema50) or not _finite(atr_value) or open_px <= 0:
+                    skipped += 1
+                    continue
+                entry_price = open_px * (1.0 + slip)
+                stop_loss = ema50 - config.strategy.sl_buffer_atr_mult * atr_value
+                trade, reason = create_paper_trade(
+                    symbol=symbol,
+                    signal_date=sig_day_s,
+                    entry_time=pd.Timestamp(stamp).isoformat(),
+                    entry_price=entry_price,
+                    stop_loss=stop_loss,
+                    equity=equity,
+                    open_trades=open_trades,
+                    cfg=paper_cfg,
+                    target_rr=config.strategy.target_rr,
+                    trail_distance_mult=config.strategy.trail_distance_mult,
+                    signal_status="CONFIRMED",
+                    ema20=_float(sig_row.get("ema_fast")),
+                    ema50=ema50,
+                    ema100=ema50 if config.strategy.trend_ema == config.strategy.slow_ema else _float(sig_row.get("ema_trend")),
+                    atr=atr_value,
+                    signal_close=sig_close,
+                )
+                if reason is not None or trade is None:
+                    skipped += 1
+                    continue
+                open_trades.append(trade)
+                all_trades.append(trade)
+            pending_next_open = []
 
         # 1) Manage trades entered on earlier days with today's final candle.
         still_open: list[PaperTrade] = []
@@ -173,6 +230,9 @@ def run_backtest(
             if not bool(row.get("long_signal", False)):
                 continue
             signals += 1
+            if entry_mode == "next_open":
+                pending_next_open.append((symbol, day_s, row))
+                continue
             if paper_cfg.one_trade_per_symbol and any(
                 t.symbol == symbol for t in open_trades
             ):
@@ -355,6 +415,23 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="size every trade from the original start capital",
     )
     parser.add_argument(
+        "--entry",
+        choices=["pre_close", "next_open"],
+        default="pre_close",
+        help="entry timing: pre_close (default) or next_open",
+    )
+    parser.add_argument(
+        "--risk-sweep",
+        default="",
+        help="comma-separated risk %% values, e.g. 0.5,1,1.5,2,3",
+    )
+    parser.add_argument(
+        "--years",
+        type=int,
+        default=5,
+        help="years of daily history to download (default 5)",
+    )
+    parser.add_argument(
         "--csv", default="", help="optional path to write closed+open trades CSV"
     )
     args = parser.parse_args(argv)
@@ -367,8 +444,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.symbols
         else list(config.symbols)
     )
-    provider = YFinanceProvider(timezone=config.timezone)
-    LOGGER.info("Downloading daily history for %s symbols", len(symbols))
+    provider = YFinanceProvider(
+        timezone=config.timezone,
+        history_period=f"{max(1, int(args.years))}y",
+    )
+    LOGGER.info("Downloading %sy daily history for %s symbols", max(1, int(args.years)), len(symbols))
     history = provider.get_history(symbols, include_today=False)
     if args.bars and args.bars > 0:
         history = {
@@ -380,10 +460,32 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("No history returned; check your internet connection and symbols.")
         return 1
 
+    if args.risk_sweep:
+        risk_values = [float(x.strip()) for x in args.risk_sweep.split(",") if x.strip()]
+        print(f"{'Risk %':>8} | {'Trades':>6} | {'Return %':>10} | {'Max DD %':>10} | {'Final Equity':>14}")
+        print("-" * 60)
+        for risk_pct in risk_values:
+            sweep_res = run_backtest(
+                history,
+                config,
+                compounding=not args.no_compounding,
+                entry_mode=args.entry,
+                risk_per_trade_pct=risk_pct,
+                start=args.start or None,
+                end=args.end or None,
+            )
+            st = sweep_res.stats
+            print(
+                f"{risk_pct:8.2f} | {st.total_trades:6d} | {st.return_pct:+10.2f} | "
+                f"{st.max_drawdown_pct:10.2f} | {st.final_equity:14,.2f}"
+            )
+        return 0
+
     result = run_backtest(
         history,
         config,
         compounding=not args.no_compounding,
+        entry_mode=args.entry,
         start=args.start or None,
         end=args.end or None,
     )

@@ -259,18 +259,55 @@ Job A/B idempotency, missed-day replay, startup repair, and the backtester.
 
 ---
 
-## 7. Railway deployment
+## 7. Railway cron mode (Free plan, single daily run)
 
-The root `Procfile` and `railway.toml` both start **one always-on worker**:
+`railway.toml` and `Dockerfile` run `python -u run_daily.py` with `restartPolicyType = "NEVER"`.
+(`main.py` and `Procfile` remain unchanged for always-on hosts such as a local VM.)
+
+### Cron Schedule & Variables
+- **Railway Cron Schedule (UTC):** `25 9 * * 1-5` (starts ~14:55 IST, Mon–Fri)
+- **Volume:** Mount a Railway Volume at `/data`
+- **Required / Recommended Variables:**
+  - `DB_PATH=/data/bot.db`
+  - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
+  - `GOOGLE_SHEET_NAME`, `GOOGLE_SERVICE_ACCOUNT_JSON`
+  - If the `/data` volume is not writable, set **`RAILWAY_RUN_UID=0`** in Railway Variables.
+
+### Storage Test Procedure
+Before going live, run `check_storage.py` twice in Railway (or via `railway run`):
+1. First run logs and sends Telegram: `Storage test: run #1`
+2. Second run (after a redeploy/restart) must report: `Storage test: run #2`
+If it resets to `#1`, the `/data` volume is not mounted properly.
+
+### Staging Test with Time Overrides
+To test the full `run_daily.py` flow outside market hours, temporarily set in Railway Variables (or `.env`):
+```env
+JOB0_TIME=19:00
+JOBA_TIME=19:02
+JOBB_TIME=19:04
+FORCE_TRADING_DAY=true
+```
+Remove these overrides before live trading. `run_daily.py` logs a clear `WARNING` whenever any override is active.
+
+### First-Week Checklist
+- Confirm `Storage test: run #2` passes across a redeploy.
+- Confirm Telegram receives `Daily run started`, `SCAN REPORT`, and `CLOSE REPORT` after 15:55 IST.
+- Confirm Google Sheets (`Trades`, `Signals`, `Scans`, `Summary`, `Log`) updates after Job A and Job B.
+- Confirm Friday's Job B sends the weekly `bot.db` backup document to Telegram (or run `python run_finalize.py --export-db`).
+- Run `python backtest.py --years 5 --risk-sweep 0.5,1,1.5,2,3` to inspect risk/drawdown sensitivity.
+
+---
+
+## 7b. Always-on worker (VM / local)
+
+The root `Procfile` starts **one always-on worker**:
 
 ```
 worker: python main.py
 ```
 
-`railway.toml` builds the root `Dockerfile` and runs `python -u main.py`.
-
 APScheduler runs in-process, so **do not use external cron and do not run more
-than one replica**. Multiple instances would race on the same database.
+than one replica** when using `main.py`.
 
 ### Steps
 
